@@ -94,10 +94,34 @@ class SoundTests(unittest.TestCase):
                 self.assertLess(first / n / r, 0.006, pack.name)
         self.assertLess(20 * math.log10(max(levels) / min(levels)), 1.0)
 
+    def test_soft_and_hard_are_real_clicks(self):
+        for name in list(sounds.BUILTIN)[:-1]:
+            bank = sounds.SoundBank(sounds.get_pack(name))
+            bank.load(False)
+            self.assertFalse(bank.auto_soft, name)
+
+            def level(tier, kind="press"):
+                clips = bank.clips[(kind, tier)]
+                return sum(tuner.loudness(*c) for c in clips) / len(clips)
+            for kind in ("press", "release"):
+                self.assertLess(level("soft", kind), 0.75 * level("normal", kind), name)
+                self.assertGreater(level("hard", kind), 1.02 * level("normal", kind), name)
+                self.assertLess(level("hard", kind), 1.5 * level("normal", kind), name)
+
+    def test_key_tones(self):
+        tones = tuner.key_tones(["a", "b", "c"])
+        self.assertEqual(tones["a"], 0.0)
+        self.assertEqual(len(set(tones.values())), 3)
+        bank = sounds.SoundBank(sounds.get_pack("Thock"))
+        bank.load(False)
+        base = bank.converted("press", "normal", 2, RATE)[0]
+        up = bank.converted("press", "normal", 2, RATE, 1.2)[0]
+        self.assertAlmostEqual(len(up) / len(base), 2 ** (-1.2 / 12), places=2)
+
     def test_bake_and_duplicate(self):
         name = sounds.bake_pack("Butter", "Baked", {"soft": 40, "pitch": -2})
         n_press, n_release, _ = sounds.get_pack(name).summary()
-        self.assertEqual((n_press, n_release), (8, 8))
+        self.assertEqual((n_press, n_release), (19, 15))   # 8 normal, plus the soft and hard ones
         self.assertEqual(sounds.duplicate_pack("Default"), "Classic copy")
 
     def test_own_pack_beats_builtin_with_the_same_name(self):
@@ -132,6 +156,12 @@ class UpgradeTests(unittest.TestCase):
         s = self.load({"version": 5, "profiles": {"A": {"tune": {"soft": 30}}}, "active_profile": "A"})
         self.assertIsNone(s.upgraded_from)
         self.assertEqual(s.p("tune")["soft"], 30)
+
+    def test_new_options_are_off_for_existing_setups(self):
+        s = self.load({"version": 5, "profiles": {"A": {"key_tones": "yes"}, "B": {}}, "active_profile": "A"})
+        self.assertIs(type(s.p("key_tones")), bool)
+        self.assertFalse(s.data["profiles"]["B"]["key_tones"])
+        self.assertEqual(s["seen_version"], "")
 
     def test_fresh_install(self):
         s = settings.Settings(os.path.join(tempfile.mkdtemp(), "none.json"))
@@ -230,6 +260,22 @@ class ObsTests(unittest.TestCase):
         self.assertIn("doubled", J([good, self.src(obs.DESKTOP_CAPTURE)], "app")[1])
         self.assertEqual(J([good, self.src(obs.DESKTOP_CAPTURE, muted=True)], "app")[0], obs.OK)
         self.assertEqual(J([], "cable")[0], obs.WARN)
+        names = {"{a}": "CABLE Output (VB-Audio Virtual Cable)", "{b}": "Microphone (C920)", "{c}": "Voicemeeter Out B2 (VB-Audio)"}
+
+        def dev(i, **kw):
+            return {**self.src(obs.DEVICE_CAPTURE, **kw), "settings": {"device_id": i}}
+
+        def C(found, cable="CABLE Input (VB-Audio Virtual Cable)"):
+            return J(found, "cable", cable=cable, names=names)
+        self.assertEqual(C([dev("{b}"), dev("{a}")])[0], obs.OK)
+        self.assertIn("isn't listening", C([dev("{b}")])[1])
+        self.assertIn("C920", C([dev("{b}")])[2])
+        self.assertEqual(C([dev("{c}")])[0], obs.BAD)                      # a different cable
+        self.assertEqual(C([dev("{c}")], "Voicemeeter Input (VB-Audio Voicemeeter VAIO)")[0], obs.OK)
+        self.assertIn("muted", C([dev("{a}", muted=True)])[1])
+        self.assertIn("twice", C([dev("{a}"), dev("{a}")])[1])
+        self.assertEqual(C([])[0], obs.BAD)
+        self.assertEqual(C([dev("default")])[0], obs.WARN)
         old = self.src(obs.APP_CAPTURE, "Clickwave:TkTopLevel:Clickwave.exe")
         self.assertIn("old Clickwave", J([old], "app")[1])
         old["settings"]["priority"] = obs.MATCH_EXE

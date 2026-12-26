@@ -34,6 +34,14 @@ def tune_key(tune):
     return tuple(t[k] for k in TUNE_DEFAULTS)
 
 
+# Semitones per key, in the order the keys were added. The first one keeps the sound exactly as it is.
+KEY_TONES = (0.0, 1.2, -1.2, 0.6, -0.6, 1.8, -1.8, 0.9, -0.9)
+
+
+def key_tones(inputs):
+    return {ident: KEY_TONES[i % len(KEY_TONES)] for i, ident in enumerate(inputs)}
+
+
 def is_flat(tune):
     return tune_key(tune) == tuple(TUNE_DEFAULTS.values())
 

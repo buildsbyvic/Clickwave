@@ -23,6 +23,7 @@ PROFILE_DEFAULTS = {
     "overrides": {},            # ident -> {"pack": name|None, "volume": pct|None}
     "pack": "Butter",
     "tune": dict(TUNE_DEFAULTS),   # see tuner.py
+    "key_tones": False,            # give every key a slightly different tone
     "pitch_variation": True,
     "humanize": False,
     "app_filter": False,        # only click while listed apps are focused
@@ -65,6 +66,7 @@ GLOBAL_DEFAULTS = {
     "minimize_to_tray": False,
     "close_to_tray": False,
     "start_minimized": False,
+    "seen_version": "",            # the window shows once after an update, even if set to open minimized
     "launch_on_startup": False,
     # stream overlay
     "overlay": False,

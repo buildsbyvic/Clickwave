@@ -7,6 +7,10 @@
 <p align="center"><b>Clean, real-time click sounds for your keyboard and mouse - built for gamers and streamers.</b><br>
 Windows 10/11 · free · no install</p>
 
+<p align="center"><a href="https://github.com/buildsbyvic/Clickwave/releases/latest"><b>Download the latest version</b></a></p>
+
+<p align="center"><img src="docs/play.png" width="780" alt="The Play page: live click waveform, CPS, keys and volume"></p>
+
 ---
 
 ## Why it exists
@@ -20,13 +24,16 @@ viewers hear your clicks again without your mic ever being involved.
 
 ## Features
 
+<p align="center"><img src="docs/sounds.png" width="780" alt="The Sounds page: built-in clicks and the tuner"></p>
+
 **Sounds**
 - Nine built-in clicks made for Clickwave, from deep and thocky (*Butter*, *Thock*, *Marble*) to barely there (*Cloud*), plus the original *Classic*
 - **Tuner:** thock, softness, length and pitch for any sound. Save the result as your own
 - Every sound plays at the same loudness, so switching never blasts your ears
 - **Record your own keyboard:** Clickwave finds every click, splits presses from key-ups, and lets you trim by hand
 - Import **GD clickpacks**, **Mechvibes packs** or plain audio files, and share yours as a `.zip`
-- Softer clicks when you spam, small pitch and loudness changes, and a separate sound, level and side per key
+- **Real soft and hard clicks:** fast taps play a light press and a press after a pause plays a full one, each made as its own sound
+- **Each key can have its own tone,** and you can set a separate sound, level and side per key
 
 **Games**
 - Give a profile its games: open one, and Clickwave switches to that profile and starts. Close it, and it stops
@@ -37,10 +44,15 @@ viewers hear your clicks again without your mic ever being involved.
 - App capture needs no virtual cable. Cable routing (VB-CABLE, Voicemeeter) is still there
 - **OBS dock:** Clickwave's controls as a panel inside OBS. Turn it on under *Stream*, copy the link, then in OBS use
   *Docks > Custom Browser Docks*
+
+  <img src="docs/dock.png" width="560" alt="The OBS dock: start and stop, profile, sound, waveform, CPS and volume">
+
 - **Key overlay:** your keys and CPS as an OBS Browser source, with a drag-and-drop designer
 
 **History**
 - Every session with its CPS graph and clicks per key. It stays on your PC
+
+<p align="center"><img src="docs/history.png" width="780" alt="The History page: clicks per day and a session's CPS graph"></p>
 
 **The rest**
 - About 10 ms engine latency (WASAPI device period), hotkeys that work in game, a CPS test, tray mode, light and dark

@@ -55,6 +55,12 @@ def click(p,seed,kind='press'):
     y=filt(y,p.get('hp',70),p['top'],2)
     y*=np.clip(1-(np.arange(n)/SR-.10)/.035,0,1)
     return y
+def pressed(p,how):
+    """The same switch pressed lightly or bottomed out: a light press is darker, rounder and shorter,
+    a hard one has more thock and more contact. (how: 'soft' or 'hard')"""
+    k=dict(soft=dict(cen=.86,hi=.74,top=.74,nhi=.76,noise=.50,atk=1.6,tau=.84,thock=.78,ntau=.9,air=.8),
+           hard=dict(cen=1.05,hi=1.15,top=1.20,nhi=1.15,noise=1.45,atk=.82,tau=1.10,thock=1.28,tt=1.12,air=1.15))[how]
+    return {n:v*k.get(n,1) if not isinstance(v,tuple) else v for n,v in p.items()}
 def loud(y):  # A-weighted energy, for level matching
     f=np.fft.rfftfreq(8192,1/SR); Y=np.abs(np.fft.rfft(y[:8192],8192))**2; f2=f*f
     A=(12194**2*f2**2/((f2+20.6**2)*np.sqrt((f2+107.7**2)*(f2+737.9**2))*(f2+12194**2)+1e-9))*1.2589
@@ -88,11 +94,19 @@ if __name__ == '__main__':
         press = [y / loud(y) * 10 ** (rng.normal(0, .5) / 20) for y in press]
         rel = [y / loud(y) * .62 * 10 ** (rng.normal(0, .5) / 20) for y in rel]
         g = .80 / max(np.abs(y).max() for y in press + rel)
+        sets = [('', 'press', press), ('', 'release', rel)]
+        for how, level, n, seed in (('soft', .58, 6, 200), ('hard', 1.16, 5, 300)):
+            q = pressed(p, how)
+            for kind, k, extra, count in (('press', 1.0, 0, n), ('release', .62, 50, n - 2)):
+                ys = [click(q, 1000 * i + seed + extra + s, kind) for s in range(count)]
+                ys = [y / loud(y) * k * level * 10 ** (rng.normal(0, .4) / 20) for y in ys]
+                top = max(np.abs(y).max() for y in ys) * g
+                sets.append((how + '_', kind, [y * min(1, .97 / top) for y in ys]))
         os.makedirs(os.path.join(root, name))
-        for kind, ys in (('press', press), ('release', rel)):
+        for how, kind, ys in sets:
             for j, y in enumerate(ys, 1):
                 end = min(len(y), int(np.nonzero(np.abs(y) > 1e-4 * np.abs(y).max())[0][-1]) + 48)
                 d = (np.clip(y[:end] * g, -1, 1) * 32767).astype('<i2').tobytes()
-                with wave.open(os.path.join(root, name, f'{kind}_{j:02d}.wav'), 'wb') as w:
+                with wave.open(os.path.join(root, name, f'{how}{kind}_{j:02d}.wav'), 'wb') as w:
                     w.setnchannels(1); w.setsampwidth(2); w.setframerate(SR); w.writeframes(d)
-        print(f'{name:8}', desc(press[0]))
+        print(f'{name:8}', *(f"{how or 'normal'} {desc(ys[0])['cen']} Hz" for how, kind, ys in sets if kind == 'press'))

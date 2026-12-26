@@ -105,6 +105,10 @@ class AudioManager:
                     return k
         return None
 
+    def capture_devices(self):
+        """[(endpoint id, name)] of recording devices. Names only, nothing is recorded."""
+        return self.com.call(lambda: wasapi.list_devices(wasapi.eCapture))
+
     def default(self):
         return self.default_key if self.backend == "wasapi" else "winmm:mapper"
 

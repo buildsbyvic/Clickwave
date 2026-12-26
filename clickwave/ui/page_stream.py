@@ -59,11 +59,12 @@ class StreamPage(Page):
         self.busy = True
         app = self.app
         age = None if app.last_click is None else time.time() - app.last_click
-        args = (app.settings["stream_mode"], app.engine.running, app.device_name(), age)
+        args = (app.settings["stream_mode"], app.engine.running, app.device_name(), age, app.cable_name())
+        by_name = app.settings["stream_mode"] == "cable"
 
         def work():
             try:
-                rows = obs.check(*args)
+                rows = obs.check(*args, app.capture_names() if by_name else None)
             except Exception:
                 log.exception("OBS check failed")
                 rows = [(obs.WARN, "The check didn't finish", "Details are in the log.")]

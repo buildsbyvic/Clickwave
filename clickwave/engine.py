@@ -24,7 +24,7 @@ from .inputs import MODIFIERS, key_to_id, make_combo
 from .sounds import (
     DEFAULT_PACK, FALLBACK, HUMANIZE_GAINS, TIERS, SoundBank, get_pack, render_buffer, synth_cue,
 )
-from .decode import to_format
+from .decode import resample, to_format
 from .tuner import tune_key
 from .winutil import OWN_PID, ForegroundTracker
 
@@ -45,9 +45,10 @@ def _physically_down(mod):
 
 
 class Voice:
-    """Ready-to-play buffers for one (pack, level, pan) combination."""
+    """Ready-to-play buffers for one (pack, level, pan, tone) combination."""
 
-    def __init__(self):
+    def __init__(self, spec=None):
+        self.spec = spec
         self.tables = {}     # (kind, tier) -> {device key: [ctypes buffers]}
         self.counts = {}     # (kind, tier) -> number of variants
         self.outlines = {}   # (kind, tier) -> [outline of each variant], for the live waveform
@@ -87,6 +88,7 @@ class ClickEngine:
         self.pitch = True
         self.humanize = False
         self.tune = None
+        self.key_tones = {}          # ident -> semitones, empty when every key sounds the same
         self.overrides = {}
         self.watched = frozenset()
         self.hotkeys = {}            # combo -> action
@@ -182,7 +184,7 @@ class ClickEngine:
         reload, self._reload = self._reload, False
         vol, rel = self.volume, self.release_volume
         pack, pitch, humanize = self.pack, self.pitch, self.humanize
-        overrides, watched = dict(self.overrides), self.watched
+        overrides, watched, tones = dict(self.overrides), self.watched, dict(self.key_tones)
         keys, cue_key = list(self.output_keys), self.cue_key
 
         devices = []
@@ -210,18 +212,18 @@ class ClickEngine:
             if p != pack and self._load_bank(p, pitch, reload) is None:
                 p = pack
             level = ov.get("volume")
-            return p, (1.0 if level is None else level / 100.0), (ov.get("pan") or 0) / 100.0
+            return p, (1.0 if level is None else level / 100.0), (ov.get("pan") or 0) / 100.0, tones.get(ident, 0.0)
 
-        default_key = (pack, 1.0, 0.0)
-        ident_voice = {i: voice_key(i) for i in watched if i in overrides}
+        default_key = (pack, 1.0, 0.0, 0.0)
+        ident_voice = {i: voice_key(i) for i in watched if i in overrides or tones.get(i)}
         gains = HUMANIZE_GAINS if humanize else (1.0,)
         tiers = TIERS if self.dynamics else ("normal",)
         levels = dict(self.device_levels)
         voices = {}
         for vk in {default_key, *ident_voice.values()}:
-            name, level, pan = vk
+            name, level, pan, tone = vk
             bank = self.banks[name]
-            v = Voice()
+            v = Voice(vk)
             for kind_name, kvol in (("press", vol * level), ("release", vol * level * rel)):
                 if kvol <= 0:
                     continue
@@ -234,7 +236,7 @@ class ClickEngine:
                         dvol = kvol * levels.get(dev.key, 1.0)
                         if dvol > 0:
                             table[dev.key] = [render_buffer(s, dvol * g, fmt, nch, pan)
-                                              for s in bank.converted(kind_name, tier, nch, rate) for g in gains]
+                                              for s in bank.converted(kind_name, tier, nch, rate, tone) for g in gains]
                     v.tables[(kind_name, tier)] = table
                     v.outlines[(kind_name, tier)] = [(o, kvol) for o in bank.envelopes[(kind_name, tier)] for g in gains]
                     v.counts[(kind_name, tier)] = len(bank.clips[(kind_name, tier)]) * len(gains)
@@ -321,15 +323,20 @@ class ClickEngine:
                 if bufs and idx < len(bufs):
                     dev.play(bufs[idx])
                     return
-            # Speakers aren't one of the click outputs: render on the fly.
-            bank = self.banks.get(ident and (self.overrides.get(ident) or {}).get("pack") or self.pack)
+            # Speakers aren't one of the click outputs: render on the fly, exactly as the key sounds.
+            name, key_level, pan, tone = voice.spec
+            bank = self.banks.get(name)
             clips = bank.clips.get((kind, tier)) if bank else None
             if clips and targets:
                 dev = targets[0]
                 s_, n_, r_ = clips[idx % len(clips)]
                 dn, dr, fmt = dev.fmt
-                level = self.volume * (self.release_volume if kind == "release" else 1.0)
-                dev.play(render_buffer(to_format(s_, n_, r_, dn, dr), level, fmt))
+                level = self.volume * key_level * (self.release_volume if kind == "release" else 1.0)
+                out = to_format(s_, n_, r_, dn, dr)
+                if tone:
+                    out = resample(out, dn, 2 ** (tone / 12))
+                if level > 0:
+                    dev.play(render_buffer(out, level, fmt, dn, pan))
         self._play_jobs.put(job)
 
     def play_cue(self, on):

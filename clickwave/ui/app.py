@@ -29,6 +29,7 @@ from ..history import History
 from ..inputs import input_label, split_combo
 from ..overlay import STATS_DIR, OverlayServer, write_stat_files
 from ..settings import DEFAULT_INPUTS, Settings
+from ..tuner import key_tones
 from .theme import T, apply_theme, init_fonts, style_sheet
 from .toast import Toast
 from .widgets import (
@@ -81,6 +82,10 @@ class App(QObject):
             self.upgrade()
         elif not s["onboarded"]:
             s["whats_new"] = "welcome"
+        # The first start of a new version always shows the window, even if set to open minimized.
+        self.first_run = s["seen_version"] != APP_VERSION
+        if self.first_run and s["whats_new"] != "welcome":
+            s["whats_new"], s["tab"] = APP_VERSION, 0
 
         self.audio = AudioManager(s["backend"])
         self.engine = ClickEngine(self.bridge, self.audio)
@@ -199,6 +204,7 @@ class App(QObject):
         e.pitch = s.p("pitch_variation")
         e.humanize = s.p("humanize")
         e.overrides = copy.deepcopy(s.p("overrides"))
+        e.key_tones = key_tones(s.p("inputs")) if s.p("key_tones") else {}
         e.set_inputs(s.p("inputs"))
         e.app_filter = frozenset(s.p("apps")) if (s.p("app_filter") and s.p("apps")) else None
         e.hotkeys = {combo: action for action, combo in s["hotkeys"].items()
@@ -462,7 +468,7 @@ class App(QObject):
         self.save_soon()
 
     def set_profile_option(self, key, value):
-        """pitch_variation, humanize, dynamics, soft_ms"""
+        """pitch_variation, humanize, dynamics, soft_ms, key_tones"""
         self.settings.pset(key, value)
         self.apply_engine_config()
         self.rebuild_soon()
@@ -898,6 +904,22 @@ class App(QObject):
         QGuiApplication.clipboard().setText(self.dock.url)
         self.say("Link copied", "ok")
 
+    def capture_names(self):
+        """{recording device id: name}, so the OBS check can tell a cable from a microphone."""
+        try:
+            return dict(self.audio.capture_devices())
+        except Exception as e:
+            log.info("Recording devices unavailable: %s", e)
+            return {}
+
+    def cable_name(self):
+        """The virtual cable clicks are sent to, or None."""
+        s, a = self.settings, self.audio
+        if s["stream_mode"] != "cable" or not s["send_to_stream"] or s["stream_device"] is None:
+            return None
+        key = a.find_cable() if s["stream_device"] == "auto" else a.find(s["stream_device"])
+        return a.name_of(key) if key else None
+
     def dock_soon(self):
         if self.dock.running:
             self.later("dock", 30, self.dock.refresh)
@@ -908,7 +930,7 @@ class App(QObject):
         if topic == "packs":
             self._dock_packs = None
         if topic == "stats":
-            self.dock.stats(self.stats(), list(self.center_message()))
+            self.dock.stats(self.stats(), list(self.center_message()), self.cps_test is not None)
         elif topic in ("running", "profile", "inputs", "pack", "packs", "volume", "hotkeys", "games", "look"):
             self.dock_soon()
 
@@ -923,7 +945,8 @@ class App(QObject):
                                                                "faint", "track", "accent", "on", "cap", "side")},
             "running": self.engine.running, "hotkey": input_label(hk) if hk else "",
             "pack": s.p("pack"), "volume": s.p("volume"), "release": s.p("release_volume"),
-            "packs": self._dock_packs,
+            "packs": self._dock_packs, "profile": s.profile_name, "profiles": s.profile_names(),
+            "testing": self.cps_test is not None,
             "keys": [{"id": i, "label": input_label(i).split(" ")[0] if input_label(i)[:1] in "↑↓←→" else input_label(i),
                       "down": i in self._down} for i in s.p("inputs")],
             "stats": self.stats(), "message": list(self.center_message()),
@@ -1447,8 +1470,9 @@ def main():
         raise
     win.restore()
     win.apply_on_top()
-    if not app.settings["start_minimized"]:
+    if app.first_run or not app.settings["start_minimized"]:
         win.show()
+        app.set_global("seen_version", APP_VERSION)
     elif not app.tray:
         win.showMinimized()
     qt.exec()

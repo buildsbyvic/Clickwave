@@ -361,11 +361,14 @@ class SoundBank:
     def has(self, kind, tier="normal"):
         return bool(self.clips.get((kind, tier)))
 
-    def converted(self, kind, tier, nch, rate):
-        key = (kind, tier, nch, rate)
+    def converted(self, kind, tier, nch, rate, tone=0.0):
+        """Clips in the device's format, optionally shifted by `tone` semitones (see tuner.key_tones)."""
+        key = (kind, tier, nch, rate, tone)
         out = self._converted.get(key)
         if out is None:
             out = [to_format(s, n, r, nch, rate) for s, n, r in self.clips.get((kind, tier), [])]
+            if tone:
+                out = [resample(s, nch, 2 ** (tone / 12)) for s in out]
             self._converted[key] = out
         return out
 

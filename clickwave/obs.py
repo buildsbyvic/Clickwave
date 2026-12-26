@@ -121,8 +121,43 @@ def read_sources(path):
     return out
 
 
-def judge(sources, mode, exe="clickwave.exe", cable=None):
+CABLE_FAMILIES = (("voicemeeter", "vaio"), ("cable", "vb-audio"))
+
+
+def cable_family(name):
+    """Which virtual cable a device name belongs to: "CABLE Input" and "CABLE Output" are one family."""
+    low = (name or "").lower()
+    return next((i for i, words in enumerate(CABLE_FAMILIES) if any(w in low for w in words)), None)
+
+
+def judge_cable(sources, names, cable):
+    """Is one of OBS's audio inputs the other end of our cable, and is it live?"""
+    inputs = [s for s in sources if s["id"] == DEVICE_CAPTURE]
+    fix = "Add an Audio Input Capture source and pick your virtual cable."
+    if not inputs:
+        return BAD, "OBS has no source for your cable", fix
+    ours, family = [], cable_family(cable)
+    for s in inputs:
+        name = names.get(str(s["settings"].get("device_id", "")))
+        if cable_family(name) is not None and (family is None or cable_family(name) == family):
+            ours.append((s, name))
+    if not ours:
+        known = [n for n in (names.get(str(s["settings"].get("device_id", ""))) for s in inputs) if n]
+        if not known:
+            return WARN, "Couldn't tell which device OBS uses", f"Make sure '{inputs[0]['name']}' is set to your virtual cable."
+        return BAD, "OBS isn't listening to your cable", f"It only has {known[0]}. {fix}"
+    live = [(s, n) for s, n in ours if not s["muted"] and s["volume"] > 0.001]
+    if not live:
+        return BAD, f"'{ours[0][0]['name']}' is muted in OBS", "Unmute it in the Audio Mixer."
+    if len(live) > 1 and len({n for _, n in live}) < len(live):
+        return WARN, "Your cable is in OBS twice", "Viewers hear doubled clicks. Remove one of the two sources."
+    return OK, f"OBS is listening to {live[0][1]}", ""
+
+
+def judge(sources, mode, exe="clickwave.exe", cable=None, names=None):
     """(state, headline, how to fix) for how OBS is set up. Pure logic, no Windows calls."""
+    if mode == "cable" and names:
+        return judge_cable(sources, names, cable)
     if mode == "cable":
         found = [s for s in sources if s["id"] == DEVICE_CAPTURE and s["settings"].get("device_id") not in (None, "", "default")]
         if not found:
@@ -154,7 +189,7 @@ def judge(sources, mode, exe="clickwave.exe", cable=None):
     return OK, "OBS is capturing Clickwave", ""
 
 
-def check(mode, engine_running, device_name, last_click_age):
+def check(mode, engine_running, device_name, last_click_age, cable=None, names=None):
     """[(state, title, detail)] for the Stream page."""
     rows = []
     build = sys.getwindowsversion().build if sys.platform == "win32" else 0
@@ -178,7 +213,7 @@ def check(mode, engine_running, device_name, last_click_age):
         rows.append((BAD, "Windows is too old for app capture", "Update Windows, or use a virtual cable."))
     path = scene_file()
     if path:
-        rows.append(judge(read_sources(path), mode))
+        rows.append(judge(read_sources(path), mode, cable=cable, names=names))
     elif pid is not None:
         rows.append((WARN, "Couldn't read your OBS scenes", "The rest of the check still works."))
     rows.append((OK, f"Playing on {device_name}", "") if device_name else
