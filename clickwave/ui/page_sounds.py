@@ -180,11 +180,14 @@ class SoundsPage(Page):
 
         feel = Card("Feel")
         feel.setFixedWidth(266)
-        feel.row("Softer when spamming", Toggle(s.p("dynamics"), self.set_dynamics))
+        feel.row("Soft and hard clicks", Toggle(s.p("dynamics"), self.set_dynamics),
+                 "Fast taps sound lighter, and a press after a pause sounds fuller, like a real switch.")
         self.speed = Slider("Counts as spam", 40, 250, s.p("soft_ms"), default=120, fmt="under {} ms",
                             on_change=lambda v: app.set_profile_option("soft_ms", v))
         feel.box.addWidget(self.speed)
         self.speed.setVisible(s.p("dynamics"))      # only once it has a parent, or it opens as a window
+        feel.row("Each key sounds different", Toggle(s.p("key_tones"), lambda v: app.set_profile_option("key_tones", v)),
+                 "Every key gets its own slight tone, like on a real keyboard. Your first key stays as it is.")
         feel.row("Vary the pitch", Toggle(s.p("pitch_variation"), lambda v: app.set_profile_option("pitch_variation", v)),
                  "Tiny random changes, so fast clicks don't sound copied and pasted.")
         feel.row("Vary the loudness", Toggle(s.p("humanize"), lambda v: app.set_profile_option("humanize", v)))

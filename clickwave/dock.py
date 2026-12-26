@@ -56,6 +56,7 @@ class DockServer:
         self._clients = set()
         self._lock = threading.Lock()
         self._last_stats = None
+        self._stats = ""
 
     @property
     def running(self):
@@ -132,9 +133,10 @@ class DockServer:
                 q = queue.Queue(maxsize=800)
                 with server._lock:
                     server._clients.add(q)
-                    first = server._state
+                    first = [server._state] + ([server._stats] if server._stats else [])
                 try:
-                    self.wfile.write(f"data: {first}\n\n".encode())
+                    for msg in first:            # the counters move all the time, so they come separately
+                        self.wfile.write(f"data: {msg}\n\n".encode())
                     while server._httpd is not None:
                         try:
                             msg = q.get(timeout=10)
@@ -197,11 +199,14 @@ class DockServer:
         if not same:
             self._broadcast(state)
 
-    def stats(self, stats, message):
-        now = {"type": "stats", "stats": stats, "message": message}
+    def stats(self, stats, message, testing=False):
+        now = {"type": "stats", "stats": stats, "message": message, "testing": testing}
         if now != self._last_stats:
-            self._last_stats = now
-            self.send(now)
+            text = json.dumps(now)
+            with self._lock:
+                self._last_stats, self._stats = now, text
+            if self._clients:
+                self._broadcast(text)
 
     def send(self, msg):
         if self._clients:
@@ -250,6 +255,7 @@ button:hover { background: var(--hover); }
 svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .row { display: flex; gap: 8px; flex: none; }
 #go { min-width: 86px; } #go.off { background: var(--accent); color: var(--on); }
+#who { max-width: 34%; justify-content: space-between; } #who span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #sound { flex: 1; justify-content: space-between; } #sound span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .icon { width: 34px; padding: 0; flex: none; }
 #stage { position: relative; flex: 1 1 0; min-height: 44px; background: var(--well); border-radius: 10px; overflow: hidden; }
@@ -257,7 +263,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 #say { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
   text-align: center; padding: 0 12px; background: color-mix(in srgb, var(--well) 80%, transparent); }
 #say b { font-size: 18px; font-weight: 600; } #say span { color: var(--muted); }
-#nums { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; flex: none; }
+#nums { display: grid; grid-template-columns: repeat(4, 1fr) auto; gap: 4px; flex: none; align-items: center; }
 #nums b { display: block; font-size: 20px; line-height: 1.15; font-weight: 600; font-variant-numeric: tabular-nums; }
 #nums span { color: var(--muted); }
 #keys { display: flex; flex-wrap: wrap; gap: 8px; flex: none; }
@@ -286,25 +292,28 @@ body.closed > *:not(#stage) { display: none; }
 @media (max-height: 270px) { #mix { display: none; } }
 @media (max-height: 170px) { #nums { display: none; } }
 @media (max-width: 250px) { #hear { display: none; } #go { min-width: 0; } #nums b { font-size: 17px; } #nums { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 360px) { #who { display: none; } #test { display: none; } #nums { grid-template-columns: repeat(4, 1fr); } }
+@media (max-width: 250px) { #nums { grid-template-columns: repeat(2, 1fr); } }
 </style></head>
 <body class="closed">
 <div class="row">
   <button id="go" class="off"><svg viewBox="0 0 24 24"><path id="goicon" d="M6 4l14 8-14 8z"/></svg><span id="gotext">Start</span></button>
+  <button id="who" title="Change the profile" hidden><span id="profile"></span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
   <button id="sound" title="Change the sound"><span id="pack"></span><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button>
   <button id="hear" class="icon" title="Hear it" aria-label="Hear it"><svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4zM15.5 9a4 4 0 0 1 0 6M18.5 6a8 8 0 0 1 0 12"/></svg></button>
   <button id="show" class="icon" title="Open Clickwave" aria-label="Open Clickwave"><svg viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></button>
 </div>
 <div id="stage"><canvas id="wave"></canvas><div id="say"><b id="big">Clickwave is closed</b><span id="small">Open it and this connects by itself</span></div></div>
-<div id="nums"><div><b id="cps">0</b><span>CPS</span></div><div><b id="peak">0</b><span>Peak</span></div><div><b id="session">0</b><span>Session</span></div><div><b id="lifetime">0</b><span>All time</span></div></div>
+<div id="nums"><div><b id="cps">0</b><span>CPS</span></div><div><b id="peak">0</b><span>Peak</span></div><div><b id="session">0</b><span>Session</span></div><div><b id="lifetime">0</b><span>All time</span></div><button id="test" title="Ten seconds, as fast as you can">CPS test</button></div>
 <div id="keys"></div>
 <div id="mix">
   <label><div><span>Volume</span><output id="vout"></output></div><input id="volume" type="range" min="0" max="200"></label>
   <label><div><span>Key-up click</span><output id="rout"></output></div><input id="release" type="range" min="0" max="100"></label>
 </div>
-<div id="sheet" hidden><header><span>Sounds</span><button id="done" class="icon" title="Close" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></button></header><div id="list"></div></div>
+<div id="sheet" hidden><header><span id="heading">Sounds</span><button id="done" class="icon" title="Close" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg></button></header><div id="list"></div></div>
 <script>
 const VERSION = "%VERSION%", $ = id => document.getElementById(id), caps = {};
-let S = null, es = null, trace = [], raf = 0, held = null, sendAt = {}, waiting = {};
+let S = null, es = null, trace = [], raf = 0, held = null, sendAt = {}, waiting = {}, view = "pack";
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
 
 const run = (name, value) => fetch("do", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -330,6 +339,7 @@ function state(m) {
   $("goicon").setAttribute("d", m.running ? "M6 5h12v14H6z" : "M6 4l14 8-14 8z");
   $("go").title = m.hotkey ? "Hotkey: " + m.hotkey : "";
   const now = m.packs.find(p => p.name === m.pack); $("pack").textContent = now ? now.title : m.pack;
+  $("who").hidden = m.profiles.length < 2; $("profile").textContent = m.profile;
   slide("volume", "vout", m.volume); slide("release", "rout", m.release);
   $("keys").replaceChildren(...m.keys.map(k => { const d = document.createElement("div"), b = document.createElement("b");
     b.textContent = k.label; d.className = "cap" + (k.down ? " down" : ""); d.append(b); caps[k.id] = d; return d; }));
@@ -339,12 +349,19 @@ function state(m) {
 function stats(m) {
   for (const k of ["cps", "peak", "session", "lifetime"]) $(k).textContent = compact(m.stats[k]);
   const [big, small] = m.message; $("say").hidden = !big; $("big").textContent = big || ""; $("small").textContent = small;
+  $("test").textContent = m.testing ? "Cancel" : "CPS test";
 }
 function sheet() {
   const group = (title, items) => { if (!items.length) return []; const h = document.createElement("h2"); h.textContent = title;
     return [h, ...items.map(p => { const b = document.createElement("button"), s = document.createElement("span");
       b.append(p.title, s); s.textContent = p.blurb; b.className = p.name === S.pack ? "on" : ""; b.onclick = () => run("pack", p.name); return b; })]; };
   const y = $("list").scrollTop;
+  $("heading").textContent = view === "pack" ? "Sounds" : "Profiles";
+  if (view === "profile") {
+    $("list").replaceChildren(...S.profiles.map(n => { const b = document.createElement("button"); b.textContent = n;
+      b.className = n === S.profile ? "on" : ""; b.onclick = () => { run("profile", n); $("sheet").hidden = true; }; return b; }));
+    return;
+  }
   $("list").replaceChildren(...group("Built in", S.packs.filter(p => p.builtin)), ...group("Yours", S.packs.filter(p => !p.builtin)));
   $("list").scrollTop = y;
 }
@@ -377,7 +394,9 @@ addEventListener("mousedown", e => { if (e.target.closest("button")) e.preventDe
 $("go").onclick = () => S && run("running", !S.running);
 $("hear").onclick = () => run("preview", true);
 $("show").onclick = () => run("show", true);
-$("sound").onclick = () => { $("sheet").hidden = false; sheet(); const on = document.querySelector("#list .on"); if (on) on.scrollIntoView({ block: "center" }); };
+$("test").onclick = () => run("test", true);
+$("who").onclick = () => { view = "profile"; $("sheet").hidden = false; sheet(); };
+$("sound").onclick = () => { view = "pack"; $("sheet").hidden = false; sheet(); const on = document.querySelector("#list .on"); if (on) on.scrollIntoView({ block: "center" }); };
 $("done").onclick = () => $("sheet").hidden = true;
 addEventListener("keydown", e => { if (e.key === "Escape") $("sheet").hidden = true; });
 for (const [id, out, first] of [["volume", "vout", 100], ["release", "rout", 60]]) {

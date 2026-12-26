@@ -165,7 +165,7 @@ class PlayPage(Page):
             line.addWidget(text("Press Start, then play. Streaming?"), 1)
             line.addWidget(button("Set up OBS", lambda: (app.dismiss_news(), app.win.show_page("stream"))))
         else:
-            line.addWidget(text(f"New in {APP_VERSION.rsplit('.', 1)[0]}: thocky, creamy sounds you can tune."), 1)
+            line.addWidget(text(f"New in {APP_VERSION.rsplit('.', 1)[0]}: real soft and hard clicks, and a sync test for OBS."), 1)
             line.addWidget(button("Hear them", lambda: (app.dismiss_news(), app.win.show_page("sounds")), kind="primary"))
         line.addWidget(button("", app.dismiss_news, "close", "iconflat", "Close"))
         card.box.addLayout(line)

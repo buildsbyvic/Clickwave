@@ -53,6 +53,17 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(self.ask("GET", path)[0], 404, path)
         self.assertEqual(self.ask("GET", "/secret-token/", Host="evil.example")[0], 404)
 
+    def test_a_new_dock_gets_the_current_numbers(self):
+        self.state = {"stats": {"lifetime": 1}}
+        self.d.refresh()
+        self.d.stats({"lifetime": 99}, ["", ""])           # nobody connected yet
+        c = http.client.HTTPConnection(dock.HOST, self.d.port, timeout=5)
+        c.request("GET", "/secret-token/events")
+        r = c.getresponse()
+        lines = [r.fp.readline() for _ in range(4)]
+        c.close()
+        self.assertEqual(json.loads(lines[2][6:])["stats"]["lifetime"], 99)
+
     def test_commands_are_locked_down(self):
         self.assertEqual(self.post(), 204)
         self.assertEqual(self.got, [("volume", 5)])

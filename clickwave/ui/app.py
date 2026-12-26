@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
-from .. import sounds, updates, winutil
+from .. import obs, sounds, updates, winutil
 from ..audio import AudioManager
 from ..common import (
     APP_NAME, APP_VERSION, APPDATA_DIR, ICON_PATH, ISSUES_URL, LOG_PATH, LOGO_PATH, PACKS_DIR, log,
@@ -29,10 +29,12 @@ from ..history import History
 from ..inputs import input_label, split_combo
 from ..overlay import STATS_DIR, OverlayServer, write_stat_files
 from ..settings import DEFAULT_INPUTS, Settings
+from ..tuner import key_tones
 from .theme import T, apply_theme, init_fonts, style_sheet
 from .toast import Toast
 from .widgets import (
-    NavButton, Select, ask_name, button, confirm, drop_menu, menu, paint_title_bar, recolor, set_kind, show_message, text,
+    NavButton, Select, ask_name, button, confirm, drop_menu, menu, paint_title_bar, recolor, set_kind, show_message,
+    side_margin, text,
 )
 
 CPS_TEST_SECONDS = 10
@@ -81,6 +83,10 @@ class App(QObject):
             self.upgrade()
         elif not s["onboarded"]:
             s["whats_new"] = "welcome"
+        # The first start of a new version always shows the window, even if set to open minimized.
+        self.first_run = s["seen_version"] != APP_VERSION
+        if self.first_run and s["whats_new"] != "welcome":
+            s["whats_new"], s["tab"] = APP_VERSION, 0
 
         self.audio = AudioManager(s["backend"])
         self.engine = ClickEngine(self.bridge, self.audio)
@@ -199,6 +205,7 @@ class App(QObject):
         e.pitch = s.p("pitch_variation")
         e.humanize = s.p("humanize")
         e.overrides = copy.deepcopy(s.p("overrides"))
+        e.key_tones = key_tones(s.p("inputs")) if s.p("key_tones") else {}
         e.set_inputs(s.p("inputs"))
         e.app_filter = frozenset(s.p("apps")) if (s.p("app_filter") and s.p("apps")) else None
         e.hotkeys = {combo: action for action, combo in s["hotkeys"].items()
@@ -462,7 +469,7 @@ class App(QObject):
         self.save_soon()
 
     def set_profile_option(self, key, value):
-        """pitch_variation, humanize, dynamics, soft_ms"""
+        """pitch_variation, humanize, dynamics, soft_ms, key_tones"""
         self.settings.pset(key, value)
         self.apply_engine_config()
         self.rebuild_soon()
@@ -898,6 +905,30 @@ class App(QObject):
         QGuiApplication.clipboard().setText(self.dock.url)
         self.say("Link copied", "ok")
 
+    def capture_names(self):
+        """{recording device id: name}, so the OBS check can tell a cable from a microphone."""
+        try:
+            return dict(self.audio.capture_devices())
+        except Exception as e:
+            log.info("Recording devices unavailable: %s", e)
+            return {}
+
+    def cable_name(self):
+        """The virtual cable clicks are sent to, or None."""
+        s, a = self.settings, self.audio
+        if s["stream_mode"] != "cable" or not s["send_to_stream"] or s["stream_device"] is None:
+            return None
+        key = a.find_cable() if s["stream_device"] == "auto" else a.find(s["stream_device"])
+        return a.name_of(key) if key else None
+
+    def must_stay_visible(self):
+        """OBS can't capture the sound of a window that is hidden in the tray, so then it stays on the taskbar."""
+        return self.settings["stream_mode"] == "app" and obs.app_captured()
+
+    def sync_test(self):
+        from .sync import SyncDialog
+        SyncDialog(self).present()
+
     def dock_soon(self):
         if self.dock.running:
             self.later("dock", 30, self.dock.refresh)
@@ -908,7 +939,7 @@ class App(QObject):
         if topic == "packs":
             self._dock_packs = None
         if topic == "stats":
-            self.dock.stats(self.stats(), list(self.center_message()))
+            self.dock.stats(self.stats(), list(self.center_message()), self.cps_test is not None)
         elif topic in ("running", "profile", "inputs", "pack", "packs", "volume", "hotkeys", "games", "look"):
             self.dock_soon()
 
@@ -923,7 +954,8 @@ class App(QObject):
                                                                "faint", "track", "accent", "on", "cap", "side")},
             "running": self.engine.running, "hotkey": input_label(hk) if hk else "",
             "pack": s.p("pack"), "volume": s.p("volume"), "release": s.p("release_volume"),
-            "packs": self._dock_packs,
+            "packs": self._dock_packs, "profile": s.profile_name, "profiles": s.profile_names(),
+            "testing": self.cps_test is not None,
             "keys": [{"id": i, "label": input_label(i).split(" ")[0] if input_label(i)[:1] in "↑↓←→" else input_label(i),
                       "down": i in self._down} for i in s.p("inputs")],
             "stats": self.stats(), "message": list(self.center_message()),
@@ -1230,7 +1262,7 @@ class Window(QMainWindow):
         main = QVBoxLayout()
         main.setContentsMargins(0, 0, 0, 0)
         main.setSpacing(0)
-        head = QHBoxLayout()
+        head = self.head = QHBoxLayout()
         head.setContentsMargins(20, 14, 20, 10)
         head.setSpacing(8)
         self.title = text("", "title")
@@ -1259,6 +1291,7 @@ class Window(QMainWindow):
         main.addWidget(self.stack, 1)
         line.addLayout(main, 1)
         self.setCentralWidget(root)
+        self.fit_head()
         if old is not None:
             old.deleteLater()
         self.refresh_profiles()
@@ -1336,6 +1369,14 @@ class Window(QMainWindow):
                 x, y, w, h = geom
         self.setGeometry(x, y, max(780, w), max(560, h))
 
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.fit_head()
+
+    def fit_head(self):
+        side = side_margin(self.stack.width())
+        self.head.setContentsMargins(side, 14, side, 10)
+
     def apply_on_top(self):
         on = self.app.settings["always_on_top"]
         if bool(self.windowFlags() & Qt.WindowStaysOnTopHint) != on:
@@ -1358,7 +1399,7 @@ class Window(QMainWindow):
     def changeEvent(self, e):
         super().changeEvent(e)
         if e.type() == QEvent.WindowStateChange and self.isMinimized() and not self.app.quitting:
-            if self.app.settings["minimize_to_tray"] and self.app.tray:
+            if self.app.settings["minimize_to_tray"] and self.app.tray and not self.app.must_stay_visible():
                 QTimer.singleShot(0, self.hide)
 
     def closeEvent(self, e):
@@ -1366,7 +1407,10 @@ class Window(QMainWindow):
             e.accept()
         elif self.app.settings["close_to_tray"] and self.app.tray:
             e.ignore()
-            self.hide()
+            if self.app.must_stay_visible():
+                self.showMinimized()
+            else:
+                self.hide()
         else:
             e.ignore()
             QTimer.singleShot(0, self.app.quit)
@@ -1411,6 +1455,9 @@ def selftest():
 
 
 def main():
+    if "--read-clip" in sys.argv:            # the sync test's helper process, see synctest.py
+        from ..synctest import read_clip
+        os._exit(read_clip(*sys.argv[sys.argv.index("--read-clip") + 1:][:2]))
     setup_logging()
     if sys.platform != "win32":
         print("Clickwave only runs on Windows.")
@@ -1447,9 +1494,10 @@ def main():
         raise
     win.restore()
     win.apply_on_top()
-    if not app.settings["start_minimized"]:
+    if app.first_run or not app.settings["start_minimized"]:
         win.show()
-    elif not app.tray:
+        app.set_global("seen_version", APP_VERSION)
+    elif not app.tray or app.must_stay_visible():
         win.showMinimized()
     qt.exec()
     del mutex

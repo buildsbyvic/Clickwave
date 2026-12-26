@@ -33,6 +33,7 @@ KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = GUID.from_str("00000003-0000-0010-8000-00aa003
 PKEY_Device_FriendlyName = PROPERTYKEY(GUID.from_str("a45c254e-df1c-4efd-8020-67d146a850e0"), 14)
 
 eRender = 0
+eCapture = 1
 eConsole = 0
 DEVICE_STATE_ACTIVE = 0x1
 STGM_READ = 0
@@ -103,15 +104,15 @@ def _device_name(device):
         release(store)
 
 
-def list_devices():
-    """[(endpoint_id, friendly_name)] for active playback devices.
+def list_devices(flow=eRender):
+    """[(endpoint_id, friendly_name)] for active playback (or, with eCapture, recording) devices.
     Must run on an MTA thread."""
     enum = _enumerator()
     coll = _VP()
     out = []
     try:
         # IMMDeviceEnumerator::EnumAudioEndpoints (3)
-        vcall(enum, 3, [ctypes.c_int, wintypes.DWORD, _P(_VP)], eRender, DEVICE_STATE_ACTIVE, ctypes.byref(coll))
+        vcall(enum, 3, [ctypes.c_int, wintypes.DWORD, _P(_VP)], flow, DEVICE_STATE_ACTIVE, ctypes.byref(coll))
         count = wintypes.UINT()
         vcall(coll, 3, [_P(wintypes.UINT)], ctypes.byref(count))  # IMMDeviceCollection::GetCount
         for i in range(count.value):

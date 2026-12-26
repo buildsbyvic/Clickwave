@@ -72,7 +72,7 @@ class KeyBars(QWidget):
             p.setBrush(QColor(blend(T.card, T.accent, 0.75)))
             p.drawRoundedRect(QRectF(90, y + 5, max(4, (w - 210) * v / top), 14), 4, 4)
             p.setPen(QColor(T.muted))
-            p.drawText(QRectF(w - 116, y, 116, 24), Qt.AlignVCenter | Qt.AlignRight, f"{v:,}  ({v * 100 // total}%)")
+            p.drawText(QRectF(w - 116, y, 116, 24), Qt.AlignVCenter | Qt.AlignRight, f"{v:,}  ({v * 100 / total:.0f}%)")
 
 
 class HistoryPage(Page):
