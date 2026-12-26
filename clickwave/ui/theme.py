@@ -1,32 +1,46 @@
-"""Colors, fonts, DPI scaling."""
+"""Colors, fonts and the application style sheet."""
 
-import tkinter.font as tkfont
+from PySide6.QtGui import QFont, QFontDatabase
 
+# name -> (on dark, on light, on the stream overlay)
 ACCENTS = {
-    "violet": "#7b6cff",
-    "blue": "#3b82f6",
-    "cyan": "#06b6d4",
-    "green": "#22c55e",
-    "yellow": "#eab308",
-    "orange": "#f97316",
-    "pink": "#ec4899",
-    "red": "#ef4444",
+    "violet": ("#a59dff", "#5a4fe0", "#7b6cff"),
+    "blue": ("#7ab8ff", "#2265d8", "#3b82f6"),
+    "cyan": ("#63d5e4", "#0b7a8f", "#06b6d4"),
+    "green": ("#74db9c", "#177a45", "#22c55e"),
+    "yellow": ("#ffd866", "#8a6100", "#eab308"),
+    "orange": ("#ffb070", "#b84a0c", "#f97316"),
+    "pink": ("#ff94c4", "#c2246f", "#ec4899"),
+    "red": ("#ff8d8d", "#c8323a", "#ef4444"),
 }
 
 _PALETTES = {
     "dark": dict(
-        bg="#0e1014", card="#161920", border="#232733", raised="#1f232d",
-        raised_hover="#282d39", text="#eceef4", muted="#8c93a6", faint="#5d6476",
-        tick="#383e4d", tick_strong="#555c6e", track="#262a35", knob="#ffffff",
-        shadow="#08090c", outline="#2c3140", outline_strong="#3d4352", knob_off="#a3a9b8",
+        bg="#17171c", rail="#111115", card="#1f1f26", raised="#2a2a34", hover="#343440", well="#0f0f13",
+        line="#30303b", text="#ececf2", muted="#a6a5b7", faint="#85849a", track="#34343f",
+        ok="#74db9c", warn="#ffcf6b", bad="#ff8d8d", cap="#33333f", cap_side="#0c0c10", on_accent="#121217",
     ),
     "light": dict(
-        bg="#eef0f5", card="#ffffff", border="#dfe2ea", raised="#f1f3f7",
-        raised_hover="#e5e8ef", text="#151821", muted="#5b6275", faint="#8d93a3",
-        tick="#c8ccd6", tick_strong="#959bab", track="#e3e6ec", knob="#ffffff",
-        shadow="#c9ccd4", outline="#d6dae3", outline_strong="#c0c5d0", knob_off="#ffffff",
+        bg="#f0eff5", rail="#e4e3ec", card="#fbfbfe", raised="#e9e8f0", hover="#dddce7", well="#e4e3ec",
+        line="#d8d7e2", text="#1b1b22", muted="#565567", faint="#6b6a7d", track="#d4d3df",
+        ok="#177a45", warn="#8a6100", bad="#c8323a", cap="#ffffff", cap_side="#bdbbca", on_accent="#ffffff",
     ),
 }
+
+
+class T:
+    """Current colors (class attributes, swapped by apply_theme)."""
+    dark = True
+
+
+def apply_theme(theme="dark", accent="violet"):
+    for key, value in _PALETTES.get(theme, _PALETTES["dark"]).items():
+        setattr(T, key, value)
+    T.dark = theme != "light"
+    on_dark, on_light, stream = ACCENTS.get(accent, ACCENTS["violet"])
+    T.accent = on_dark if T.dark else on_light
+    T.stream_accent = stream
+    T.accent_soft = blend(T.card, T.accent, 0.16)
 
 
 def blend(c1, c2, t):
@@ -36,105 +50,81 @@ def blend(c1, c2, t):
     return "#" + "".join(f"{int(x + (y - x) * t):02x}" for x, y in zip(a, b))
 
 
-class T:
-    """Current theme colors (class attributes, swapped by apply_theme)."""
-    dark = True
-    green = "#1f9d60"
-    green_hover = "#23af6b"
-    green_press = "#1a8752"
-    red = "#d9434b"
-    red_hover = "#e5545b"
-    red_press = "#bb3940"
-    warn = "#e0a63c"
-    ok = "#2fbf7c"
-
-
-def apply_theme(theme="dark", accent="violet"):
-    pal = _PALETTES.get(theme, _PALETTES["dark"])
-    for key, value in pal.items():
-        setattr(T, key, value)
-    T.dark = theme != "light"
-    a = ACCENTS.get(accent, ACCENTS["violet"])
-    T.accent = a
-    T.accent_hover = blend(a, "#ffffff", 0.16) if T.dark else blend(a, "#000000", 0.1)
-    T.accent_dim = blend(a, T.card, 0.5)
-    T.accent_soft = blend(T.card, a, 0.14)
-    T.accent_text = "#ffffff" if accent not in ("yellow", "cyan", "green") else "#10131a"
-    T.warn = "#e0a63c" if T.dark else "#b7791f"
-    T.ok = "#2fbf7c" if T.dark else "#16935a"
-
-
 apply_theme()
-
-_SCALE = [1.0]
-F = {}
+_family = ["Segoe UI"]
 
 
-def set_scale(value):
-    _SCALE[0] = value
+def init_fonts(app):
+    families = set(QFontDatabase.families())
+    for name in ("Segoe UI Variable Text", "Segoe UI", "Open Sans"):
+        if name in families:
+            _family[0] = name
+            break
+    app.setFont(font(13))
 
 
-def scale():
-    return _SCALE[0]
+def font(px, weight=400):
+    f = QFont(_family[0])
+    f.setPixelSize(px)
+    f.setWeight(QFont.Weight(weight))
+    f.setHintingPreference(QFont.PreferNoHinting)
+    return f
 
 
-def S(value):
-    """Scale a pixel measurement by the display's DPI."""
-    return int(round(value * _SCALE[0]))
-
-
-def init_fonts(root):
-    families = set(tkfont.families(root))
-    base = "Segoe UI Variable Text" if "Segoe UI Variable Text" in families else "Segoe UI"
-    semi = "Segoe UI Semibold" if "Segoe UI Semibold" in families else base
-    icon_family = next((f for f in ("Segoe Fluent Icons", "Segoe MDL2 Assets") if f in families), base)
-    F.update({
-        "title": (semi, 16),
-        "h2": (semi, 11),
-        "body": (base, 10),
-        "small": (base, 9),
-        "tiny": (base, 8),
-        "semi": (semi, 10),
-        "small_semi": (semi, 9),
-        "button": (semi, 11),
-        "readout": (semi, 15),
-        "stat": (semi, 14),
-        "toast": (semi, 12),
-        "mono": ("Consolas", 9),
-        "icon": (icon_family, 10),
-        "icon_small": (icon_family, 8),
-        "icon_big": (icon_family, 12),
-        "huge": (semi, 22),
-    })
-
-
-# Icon glyphs (Segoe Fluent Icons / Segoe MDL2 Assets)
-class I:
-    chevron = ""
-    close = ""
-    play = ""
-    stop = ""
-    more = ""
-    add = ""
-    check = ""
-    mic = ""
-    folder = ""
-    keyboard = ""
-    package = ""
-    files = ""
-    copy = ""
-    open = ""
-    refresh = ""
-    bolt = ""
-    trophy = ""
-    export = ""
-    reset = ""
-
-
-def round_rect(canvas, x1, y1, x2, y2, r, **kw):
-    r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
-    pts = [
-        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
-        x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
-    ]
-    return canvas.create_polygon(pts, smooth=True, **kw)
+def style_sheet():
+    t = T
+    return f"""
+    QWidget {{ color: {t.text}; font-family: "{_family[0]}"; font-size: 13px; }}
+    #window, QDialog {{ background: {t.bg}; }}
+    #rail {{ background: {t.rail}; }}
+    #page, #page_view, QScrollArea {{ background: transparent; border: 0; }}
+    #card {{ background: {t.card}; border-radius: 12px; }}
+    #note {{ background: {t.accent_soft}; border-radius: 12px; }}
+    QLabel {{ background: transparent; }}
+    QLabel[role="title"] {{ font-size: 20px; font-weight: 600; }}
+    QLabel[role="head"] {{ font-size: 15px; font-weight: 600; }}
+    QLabel[role="big"] {{ font-size: 24px; font-weight: 600; }}
+    QLabel[role="muted"] {{ color: {t.muted}; }}
+    QLabel[role="value"] {{ color: {t.muted}; font-weight: 600; }}
+    QPushButton {{ background: {t.raised}; border: 0; border-radius: 8px; padding: 0 14px; min-height: 34px;
+        font-weight: 600; }}
+    QPushButton:hover {{ background: {t.hover}; }}
+    QPushButton:pressed {{ background: {t.line}; }}
+    QPushButton:disabled {{ color: {t.faint}; }}
+    QPushButton:focus {{ border: 2px solid {t.accent}; padding: 0 12px; }}
+    QPushButton[kind="primary"] {{ background: {t.accent}; color: {t.on_accent}; }}
+    QPushButton[kind="primary"]:hover {{ background: {blend(t.accent, t.text, 0.18)}; }}
+    QPushButton[kind="primary"]:disabled {{ background: {t.raised}; color: {t.faint}; }}
+    QPushButton[kind="danger"] {{ color: {t.bad}; }}
+    QPushButton[kind="flat"] {{ background: transparent; color: {t.muted}; padding: 0 8px; }}
+    QPushButton[kind="flat"]:hover {{ color: {t.text}; background: {t.raised}; }}
+    QPushButton[kind="icon"] {{ padding: 0; min-width: 34px; max-width: 34px; }}
+    QPushButton[kind="iconflat"] {{ padding: 0; min-width: 30px; max-width: 30px; min-height: 30px;
+        background: transparent; }}
+    QPushButton[kind="iconflat"]:hover {{ background: {t.hover}; }}
+    QPushButton::menu-indicator {{ image: none; width: 0; }}
+    QLineEdit {{ background: {t.well}; border: 1px solid {t.line}; border-radius: 8px; padding: 0 10px;
+        min-height: 34px; selection-background-color: {t.accent}; selection-color: {t.on_accent}; }}
+    QLineEdit:focus {{ border: 1px solid {t.accent}; }}
+    QComboBox {{ background: {t.raised}; border: 2px solid transparent; border-radius: 8px; padding: 0 10px;
+        min-height: 30px; font-weight: 600; }}
+    QComboBox:hover {{ background: {t.hover}; }}
+    QComboBox:focus {{ border-color: {t.accent}; }}
+    QComboBox::drop-down {{ border: 0; width: 24px; }}
+    QComboBox::down-arrow {{ image: none; }}
+    QComboBox QAbstractItemView {{ background: {t.card}; border: 1px solid {t.line}; padding: 4px; outline: 0;
+        selection-background-color: {t.accent_soft}; selection-color: {t.text}; }}
+    QComboBox QAbstractItemView::item {{ min-height: 30px; padding: 0 8px; border-radius: 6px; }}
+    QMenu {{ background: {t.card}; border: 1px solid {t.line}; border-radius: 8px; padding: 5px; }}
+    QMenu::item {{ padding: 7px 26px 7px 12px; border-radius: 6px; }}
+    QMenu::item:selected {{ background: {t.raised}; }}
+    QMenu::item:disabled {{ color: {t.faint}; }}
+    QMenu::separator {{ height: 1px; background: {t.line}; margin: 5px 6px; }}
+    QMenu::indicator {{ width: 0; }}
+    QToolTip {{ background: {t.raised}; color: {t.text}; border: 1px solid {t.line}; padding: 6px 8px; }}
+    QScrollBar:vertical {{ background: transparent; width: 12px; margin: 2px; }}
+    QScrollBar::handle:vertical {{ background: {t.hover}; border-radius: 4px; min-height: 36px; }}
+    QScrollBar::handle:vertical:hover {{ background: {t.faint}; }}
+    QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page {{ background: none;
+        height: 0; }}
+    """

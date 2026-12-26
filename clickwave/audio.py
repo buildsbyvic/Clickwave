@@ -23,6 +23,7 @@ class AudioManager:
         self.default_key = None    # key of the current system default
         self._open = {}            # key -> device object
         self._lock = threading.Lock()
+        self.warm = False
         self.set_backend(preference)
 
     # --- backend ---
@@ -131,7 +132,25 @@ class AudioManager:
             log.warning("Device %s opened with no usable voices", name)
         with self._lock:
             self._open[key] = dev
+        if self.warm:
+            self._apply_warm([dev])
         return dev
+
+    def set_warm(self, warm):
+        """Keep the outputs awake while listening (see wasapi.py)."""
+        if warm != self.warm:
+            self.warm = warm
+            with self._lock:
+                devs = list(self._open.values())
+            self._apply_warm(devs)
+
+    def _apply_warm(self, devs):
+        devs = [d for d in devs if hasattr(d, "set_warm")]
+        if devs:
+            try:
+                self.com.call(lambda: [d.set_warm(self.warm) for d in devs])
+            except Exception as e:
+                log.warning("Keeping the output awake failed: %s", e)
 
     def close_unused(self, keep):
         with self._lock:

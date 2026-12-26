@@ -200,25 +200,14 @@ def remove_legacy_autostart(key_path=RUN_KEY):
 # Window helpers
 # ------------------------------------------------------------
 
-def set_dpi_awareness():
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        try:
-            user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
-def style_title_bar(root, dark, bg, fg):
+def style_title_bar(hwnd, dark, bg, fg):
     """Title bar colors to match the theme (Windows 10/11)."""
     try:
-        hwnd = ctypes.c_void_p(int(root.wm_frame(), 16))
         dwm = ctypes.windll.dwmapi
 
         def setattr_(attr, value):
             v = ctypes.c_int(value)
-            dwm.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(v), ctypes.sizeof(v))
+            dwm.DwmSetWindowAttribute(ctypes.c_void_p(int(hwnd)), attr, ctypes.byref(v), ctypes.sizeof(v))
 
         def colorref(hex_color):
             r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
@@ -231,30 +220,10 @@ def style_title_bar(root, dark, bg, fg):
         pass
 
 
-def make_overlay(window):
-    """Make a Tk toplevel a click-through, non-activating overlay."""
-    try:
-        hwnd = int(window.wm_frame(), 16)
-        GWL_EXSTYLE = -20
-        style = user32.GetWindowLongPtrW(hwnd, GWL_EXSTYLE)
-        style |= 0x00000080 | 0x08000000 | 0x00000020 | 0x00080000 | 0x00000008
-        #        TOOLWINDOW   NOACTIVATE   TRANSPARENT  LAYERED      TOPMOST
-        user32.SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style)
-    except Exception:
-        pass
-
-
-def work_area():
-    """(left, top, right, bottom) of the primary monitor minus taskbar."""
-    rect = wintypes.RECT()
-    if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):  # SPI_GETWORKAREA
-        return rect.left, rect.top, rect.right, rect.bottom
-    return 0, 0, user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
-
-
-def virtual_screen():
-    return (user32.GetSystemMetrics(76), user32.GetSystemMetrics(77),
-            user32.GetSystemMetrics(78), user32.GetSystemMetrics(79))
+def pid_alive(pid, exe):
+    """Is this pid still the same program?"""
+    path = exe_of_pid(pid) if pid else None
+    return bool(path) and os.path.basename(path).lower() == exe
 
 
 kernel32.CreateMutexW.restype = wintypes.HANDLE

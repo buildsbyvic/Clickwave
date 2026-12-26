@@ -1,395 +1,301 @@
-"""Overlay designer: arrange and style the OBS input overlay, live."""
+"""Overlay designer: arrange and style the OBS key overlay, live."""
 
 import copy
-import tkinter as tk
-from tkinter import colorchooser
+
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtWidgets import QColorDialog, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
 from .. import overlay as ov
+from .. import winutil
 from ..inputs import input_label
-from . import aa
-from .theme import F, I, S, T, blend
-from .widgets import (
-    Dialog, Dropdown, MarkerSlider, PopupMenu, PromptDialog, RoundedButton, ToggleSwitch, label, link,
-)
+from .theme import T, blend, font
+from .widgets import Dialog, Page, Select, Slider, Toggle, ask_name, button, clear_layout, menu, text
 
-PREVIEW_BG = "#2b2e36"   # stands in for the stream behind the overlay
+PREVIEW_BG = "#2b2e36"          # stands in for the game behind the overlay
 SNAP = 0.5
+
+
+class Canvas(QWidget):
+    def __init__(self, dlg):
+        super().__init__()
+        self.dlg = dlg
+        self.setMinimumSize(380, 330)
+        self.setMouseTracking(True)
+        self.rects = []
+        self.hover = None
+        self.drag = None            # [ident, x0, y0, start position or None]
+        self.frozen = None          # (scale, x, y) held still while a key is dragged
+        self.scale, self.origin = 1.0, (0.0, 0.0)
+
+    def content(self, normalize):
+        """Layout in overlay pixels, the same math the OBS page uses."""
+        st = self.dlg.style_
+        size, gap = st["key_size"], st["gap"]
+        keys = ov.compute_layout(self.dlg.keys(), st, normalize)
+        kw = max([k["x"] * (size + gap) + k["w"] * size + (k["w"] - 1) * gap for k in keys] or [0])
+        kh = max([k["y"] * (size + gap) + size for k in keys] or [0])
+        stats = st["stats"] if st["stats_pos"] != "hidden" else []
+        bw, bh, n = size * 1.1, size * 0.95, len(stats)
+        if st["stats_pos"] in ("left", "right"):
+            sw, sh = (bw if n else 0), n * bh + max(0, n - 1) * gap
+        else:
+            sw, sh = n * bw + max(0, n - 1) * gap, (bh if n else 0)
+        return keys, kw, kh, stats, bw, bh, sw, sh
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        W, H = self.width(), self.height()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(PREVIEW_BG))
+        p.drawRoundedRect(QRectF(0, 0, W, H), 10, 10)
+        st = self.dlg.style_
+        size, gap = st["key_size"], st["gap"]
+        dragging = bool(self.drag and self.drag[3] is not None and self.frozen)
+        keys, kw, kh, stats, bw, bh, sw, sh = self.content(not dragging)
+        pos, between = st["stats_pos"], gap if (stats and keys) else 0
+        side = pos in ("left", "right")
+        cw = (kw + between + sw if side else max(kw, sw)) + 2 * gap
+        ch = (max(kh, sh) if side else kh + between + sh) + 2 * gap
+        self.dlg.note_size(cw, ch)
+        if dragging:
+            scale, ox, oy = self.frozen       # nothing may shift under the pointer mid-drag
+        else:
+            scale = min((W - 40) / max(1, cw), (H - 40) / max(1, ch), 2.0)
+            ox, oy = (W - cw * scale) / 2 + gap * scale, (H - ch * scale) / 2 + gap * scale
+            self.frozen = (scale, ox, oy)
+        kx, ky, sx, sy = ox, oy, ox, oy
+        if pos == "above":
+            ky += (sh + between) * scale
+        elif pos == "below":
+            sy += (kh + between) * scale
+        elif pos == "left":
+            kx += (sw + between) * scale
+        elif pos == "right":
+            sx += (kw + between) * scale
+        if pos in ("above", "below"):
+            f = {"left": 0.0, "right": 1.0}.get(st["align"], 0.5)
+            kx += (max(kw, sw) - kw) * f * scale
+            sx += (max(kw, sw) - sw) * f * scale
+        self.scale, self.origin = scale, (kx, ky)
+
+        face = blend(PREVIEW_BG, st["key_color"], st["key_opacity"] / 100)
+        lit = st["pressed_color"] or T.stream_accent
+        edge = QPen(QColor(blend(face, "#ffffff", 0.14)), max(1, scale)) if st["border"] else Qt.NoPen
+        radius = min(st["radius"], size / 2) * scale
+        px = max(6, int(size * 0.27 * st["font"] / 100 * scale))
+        grabbed = self.drag[0] if self.drag else None
+        self.rects = []
+        for k in sorted(keys, key=lambda k: k["id"] == grabbed):     # the dragged key goes on top
+            r = QRectF(kx + k["x"] * (size + gap) * scale, ky + k["y"] * (size + gap) * scale,
+                       (k["w"] * size + (k["w"] - 1) * gap) * scale, size * scale)
+            down = k["id"] in (self.hover, grabbed)
+            p.setPen(Qt.NoPen if down else edge)
+            p.setBrush(QColor(lit if down else face))
+            p.drawRoundedRect(r, radius, radius)
+            p.setPen(QColor("#ffffff" if down else st["text_color"]))
+            p.setFont(font(px, 600))
+            p.drawText(r, Qt.AlignCenter, k["label"])
+            self.rects.append((r, k["id"]))
+        names = dict(ov.STATS)
+        for i, key in enumerate(stats):
+            r = QRectF(sx + (0 if side else i * (bw + gap) * scale), sy + (i * (bh + gap) * scale if side else 0),
+                       bw * scale, bh * scale)
+            p.setPen(edge)
+            p.setBrush(QColor(face))
+            p.drawRoundedRect(r, radius, radius)
+            p.setPen(QColor(st["text_color"]))
+            p.setFont(font(max(6, int(px * 1.3)), 600))
+            p.drawText(QRectF(r.x(), r.y(), r.width(), r.height() * 0.76), Qt.AlignCenter, "0")
+            p.setPen(QColor(blend(st["text_color"], PREVIEW_BG, 0.3)))
+            p.setFont(font(max(5, int(px * 0.62))))
+            p.drawText(QRectF(r.x(), r.y() + r.height() * 0.6, r.width(), r.height() * 0.34), Qt.AlignCenter, names[key].upper())
+        if not keys:
+            p.setPen(QColor("#c9cad3"))
+            p.setFont(font(14))
+            p.drawText(self.rect(), Qt.AlignCenter, "Add keys on the Play page first")
+
+    def at(self, pt):
+        return next((i for r, i in reversed(self.rects) if r.contains(pt)), None)
+
+    def mousePressEvent(self, e):
+        ident = self.at(e.position())
+        if ident and e.button() == Qt.LeftButton:
+            self.drag = [ident, e.position().x(), e.position().y(), None]
+        elif ident and e.button() == Qt.RightButton:
+            self.dlg.key_menu(ident, e.globalPosition().toPoint())
+
+    def mouseMoveEvent(self, e):
+        x, y = e.position().x(), e.position().y()
+        if not self.drag:
+            h = self.at(e.position())
+            if h != self.hover:
+                self.hover = h
+                self.setCursor(Qt.OpenHandCursor if h else Qt.ArrowCursor)
+                self.update()
+            return
+        ident, x0, y0, start = self.drag
+        st = self.dlg.style_
+        if start is None:
+            if abs(x - x0) + abs(y - y0) < 4:
+                return
+            now = {k["id"]: [k["x"], k["y"]] for k in ov.compute_layout(self.dlg.keys(), st)}
+            if st["layout"] != "custom" or ident not in st["positions"]:
+                st["positions"], st["layout"] = now, "custom"
+                self.dlg.layout_pick.set("custom")
+            start = self.drag[3] = list(st["positions"][ident])
+        unit = (st["key_size"] + st["gap"]) * self.scale
+        spot = [round((start[0] + (x - x0) / unit) / SNAP) * SNAP, round((start[1] + (y - y0) / unit) / SNAP) * SNAP]
+        if spot != st["positions"].get(ident):
+            st["positions"][ident] = spot
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        moved = bool(self.drag and self.drag[3] is not None)
+        self.drag = None
+        if moved:
+            pos = self.dlg.style_["positions"]
+            mx, my = min(p[0] for p in pos.values()), min(p[1] for p in pos.values())
+            self.dlg.style_["positions"] = {k: [p[0] - mx, p[1] - my] for k, p in pos.items()}
+            self.dlg.commit()
+        self.update()
+
+    def leaveEvent(self, e):
+        self.hover = None
+        self.update()
 
 
 class OverlayEditor(Dialog):
     def __init__(self, app):
-        super().__init__(app.root, "Customize overlay", width=760)
+        super().__init__(app.win, "Key overlay", 780)
         self.app = app
-        self.style = ov.merge_style(app.settings["overlay_style"])
-        self._rects = []       # (x1, y1, x2, y2, ident)
-        self._drag = None
-        self._frozen = None    # (scale, ox, oy) held steady while a key is dragged
-        self._hover = None
-        b = self.body
-
-        top = tk.Frame(b, bg=T.bg)
-        top.pack(fill="both", expand=True)
-
-        # ---------------- preview ----------------
-        left = tk.Frame(top, bg=T.bg)
-        left.pack(side="left", fill="both", expand=True)
-        frame = tk.Frame(left, bg=T.border, padx=1, pady=1)
-        frame.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(frame, width=S(420), height=S(300), bg=PREVIEW_BG, highlightthickness=0, bd=0)
-        self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<Configure>", lambda e: self.redraw())
-        self.canvas.bind("<Motion>", self._motion)
-        self.canvas.bind("<Leave>", lambda e: self._set_hover(None))
-        self.canvas.bind("<ButtonPress-1>", self._press)
-        self.canvas.bind("<B1-Motion>", self._drag_move)
-        self.canvas.bind("<ButtonRelease-1>", self._release)
-        self.canvas.bind("<ButtonRelease-3>", self._right)
-        label(left, "Drag keys to arrange them · right-click a key to rename or resize it",
-              font="tiny", fg=T.faint).pack(anchor="w", pady=(S(6), 0))
-        self.size_hint = label(left, "", font="tiny", fg=T.faint, justify="left", wraplength=S(420))
-        self.size_hint.pack(anchor="w", pady=(S(2), 0))
-
-        # ---------------- controls ----------------
-        right = tk.Frame(top, bg=T.bg, width=S(270))
-        right.pack(side="left", fill="y", padx=(S(16), 0))
-
-        def section(title):
-            label(right, title.upper(), font="tiny", fg=T.faint).pack(anchor="w", pady=(S(10), S(2)))
-
-        def row(title):
-            r = tk.Frame(right, bg=T.bg)
-            r.pack(fill="x", pady=(S(4), 0))
-            label(r, title, font="small").pack(side="left")
-            return r
-
-        section("Layout")
-        r = row("Arrange")
-        self.layout_dd = Dropdown(r, [("row", "Row"), ("column", "Column"), ("grid", "Grid"), ("custom", "Custom (dragged)")],
-                                  self.style["layout"], lambda v: self.set("layout", v), height=30)
-        self.layout_dd.configure(width=S(150))
-        self.layout_dd.pack(side="right")
-        self.cols = self._slider(right, "Grid columns", "columns", (1, 2, 3, 4, 6, 8), 1, 8, "")
-
-        section("Size")
-        self._slider(right, "Key size", "key_size", (32, 48, 64, 96, 128, 160), 32, 160, " px")
-        self._slider(right, "Spacing", "gap", (0, 5, 10, 20, 30, 40), 0, 40, " px")
-        self._slider(right, "Roundness", "radius", (0, 8, 14, 24, 36, 50), 0, 50, " px")
-        self._slider(right, "Text size", "font", (60, 80, 100, 130, 160, 200), 60, 200, "%")
-
-        section("Colors")
-        sw = tk.Frame(right, bg=T.bg)
-        sw.pack(fill="x", pady=(S(4), 0))
-        self.swatches = {}
-        for key, title in (("key_color", "Keys"), ("pressed_color", "Pressed"), ("text_color", "Text")):
-            cell = tk.Frame(sw, bg=T.bg)
-            cell.pack(side="left", padx=(0, S(12)))
-            c = tk.Canvas(cell, width=S(30), height=S(30), bg=T.bg, highlightthickness=0, cursor="hand2")
-            c.pack()
-            c.bind("<ButtonRelease-1>", lambda e, k=key: self.pick_color(k))
-            label(cell, title, font="tiny", fg=T.muted).pack()
-            self.swatches[key] = c
-        self._slider(right, "Key opacity", "key_opacity", (0, 25, 50, 75, 85, 100), 0, 100, "%")
-        r = row("Key border")
-        self.border_sw = ToggleSwitch(r, self.style["border"], lambda v: self.set("border", v))
-        self.border_sw.pack(side="right")
-
-        section("Stats")
-        stats_row = tk.Frame(right, bg=T.bg)
-        stats_row.pack(fill="x", pady=(S(4), 0))
-        self.stat_toggles = {}
-        for key, title in ov.STATS:
-            cell = tk.Frame(stats_row, bg=T.bg)
-            cell.pack(side="left", padx=(0, S(12)))
-            t = ToggleSwitch(cell, key in self.style["stats"], lambda v, k=key: self.toggle_stat(k, v))
-            t.pack(side="left")
-            label(cell, title, font="small").pack(side="left", padx=(S(6), 0))
-            self.stat_toggles[key] = t
-        r = row("Position")
-        self.pos_dd = Dropdown(r, [("below", "Below keys"), ("above", "Above keys"), ("right", "Right of keys"),
-                                   ("left", "Left of keys"), ("hidden", "Hidden")],
-                               self.style["stats_pos"], lambda v: self.set("stats_pos", v), height=30)
-        self.pos_dd.configure(width=S(150))
-        self.pos_dd.pack(side="right")
-
-        section("In OBS")
-        r = row("Fit to source size")
-        self.fit_sw = ToggleSwitch(r, self.style["fit"], lambda v: self.set("fit", v))
-        self.fit_sw.pack(side="right")
-        r = row("Align")
-        self.align_dd = Dropdown(r, [("left", "Left"), ("center", "Center"), ("right", "Right")],
-                                 self.style["align"], lambda v: self.set("align", v), height=30)
-        self.align_dd.configure(width=S(150))
-        self.align_dd.pack(side="right")
-
-        btns = tk.Frame(b, bg=T.bg)
-        btns.pack(fill="x", pady=(S(14), 0))
-        link(btns, "Reset to default", self.reset, font="small").pack(side="left")
+        self.style_ = ov.merge_style(app.settings["overlay_style"])
+        self.resize(800, 600)
+        body = QHBoxLayout()
+        body.setSpacing(16)
+        left = QVBoxLayout()
+        self.canvas = Canvas(self)
+        left.addWidget(self.canvas, 1)
+        self.hint = text("Drag keys to move them. Right-click one to rename or widen it.", "muted")
+        left.addWidget(self.hint)
+        self.size_text = text("", "muted")
+        left.addWidget(self.size_text)
+        body.addLayout(left, 1)
+        self.panel = Page()
+        self.panel.setFixedWidth(272)
+        self.panel.col.setContentsMargins(0, 0, 8, 0)
+        self.panel.col.setSpacing(8)
+        body.addWidget(self.panel)
+        self.box.addLayout(body, 1)
+        extra = [button("Reset", self.reset, "reset")]
         if app.overlay.running:
-            RoundedButton(btns, "Open in browser", lambda: app.open_url(app.overlay.url), height=34,
-                          font=F["small"], icon=I.open).pack(side="right", padx=(S(8), 0))
-        RoundedButton(btns, "Done", self.cancel, height=34, variant="primary").pack(side="right")
-        self.bind("<Return>", lambda e: self.cancel())
-        self._update_controls()
-        self.present()
-        self.redraw()
-
-    # ---------------- helpers ----------------
-    def _slider(self, parent, title, key, marks, lo, hi, unit):
-        head = tk.Frame(parent, bg=T.bg)
-        head.pack(fill="x", pady=(S(4), 0))
-        label(head, title, font="small").pack(side="left")
-        readout = label(head, f"{self.style[key]}{unit}", font="small_semi")
-        readout.pack(side="right")
-
-        def changed(v):
-            readout.config(text=f"{v}{unit}")
-            self.set(key, v)
-        s = MarkerSlider(parent, marks, lo, hi, self.style[key], command=changed, snap=False, compact=True)
-        s.configure(bg=T.bg)
-        s.pack(fill="x")
-        s._readout, s._key, s._unit = readout, key, unit
-        return s
+            extra.append(button("Open in browser", lambda: winutil.open_path(app.overlay.url), "open"))
+        self.buttons(button("Done", self.accept, kind="primary"), left=extra)
+        self.build()
 
     def keys(self):
         return [(i, input_label(i)) for i in self.app.settings.p("inputs")]
 
+    def build(self):
+        col, st = self.panel.col, self.style_
+        clear_layout(col)
+
+        def row(name, control):
+            line = QHBoxLayout()
+            line.addWidget(text(name))
+            line.addStretch(1)
+            control.setAccessibleName(name)
+            line.addWidget(control)
+            col.addLayout(line)
+            return control
+
+        def slide(name, key, lo, hi, fmt):
+            s = Slider(name, lo, hi, st[key], default=ov.DEFAULT_STYLE[key], fmt=fmt, on_change=lambda v: self.set(key, v))
+            col.addWidget(s)
+            return s
+        self.layout_pick = row("Layout", Select([("row", "Row"), ("column", "Column"), ("grid", "Grid"), ("custom", "My own")],
+                                                st["layout"], lambda v: self.set("layout", v), width=140))
+        self.columns = slide("Columns", "columns", 1, 8, "{}")
+        self.columns.setVisible(st["layout"] == "grid")
+        row("Line up", Select([("left", "Left"), ("center", "Center"), ("right", "Right")], st["align"],
+                              lambda v: self.set("align", v), width=140))
+        slide("Key size", "key_size", 32, 160, "{} px")
+        slide("Spacing", "gap", 0, 40, "{} px")
+        slide("Roundness", "radius", 0, 50, "{} px")
+        slide("Text size", "font", 60, 200, "{}%")
+        slide("Key opacity", "key_opacity", 0, 100, "{}%")
+        for key, name in (("key_color", "Key color"), ("pressed_color", "Pressed color"), ("text_color", "Text color")):
+            b = QPushButton()
+            color = st[key] or T.stream_accent
+            b.setFocusPolicy(Qt.TabFocus)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet(f"QPushButton {{ background: {color}; border: 2px solid {T.line}; border-radius: 8px;"
+                            " min-width: 44px; max-width: 44px; min-height: 24px; max-height: 24px; padding: 0; }")
+            b.clicked.connect(lambda _=False, k=key: self.pick_color(k))
+            row(name, b)
+        row("Key border", Toggle(st["border"], lambda v: self.set("border", v)))
+        for key, name in ov.STATS:
+            row(f"Show {name if name == 'CPS' else name.lower()}", Toggle(key in st["stats"], lambda v, k=key: self.set_stat(k, v)))
+        row("Numbers go", Select([("below", "Below"), ("above", "Above"), ("left", "Left"), ("right", "Right"), ("hidden", "Hidden")],
+                                 st["stats_pos"], lambda v: self.set("stats_pos", v), width=140))
+        row("Fill the OBS source", Toggle(st["fit"], lambda v: self.set("fit", v)))
+        col.addStretch(1)
+
     def set(self, key, value):
-        self.style[key] = value
-        if key == "align" and self.style["layout"] == "custom":
-            # A dragged layout isn't re-flowed automatically, so line its rows up once, here.
-            items = ov.compute_layout(self.keys(), self.style)
+        self.style_[key] = value
+        if key == "layout":
+            self.columns.setVisible(value == "grid")
+        if key == "align" and self.style_["layout"] == "custom":
+            items = ov.compute_layout(self.keys(), self.style_)
             ov.align_rows(items, value)
-            self.style["positions"] = {k["id"]: [k["x"], k["y"]] for k in items}
-        self._update_controls()
+            self.style_["positions"] = {k["id"]: [k["x"], k["y"]] for k in items}
+        self.commit()
+
+    def set_stat(self, key, on):
+        self.style_["stats"] = [k for k, _ in ov.STATS if (k == key and on) or (k != key and k in self.style_["stats"])]
         self.commit()
 
     def commit(self):
-        self.app.set_overlay_style(copy.deepcopy(self.style))
-        self.redraw()
+        self.app.set_overlay_style(copy.deepcopy(self.style_))
+        self.canvas.update()
 
-    def toggle_stat(self, key, on):
-        stats = [k for k, _ in ov.STATS if (k == key and on) or (k != key and k in self.style["stats"])]
-        self.style["stats"] = stats
-        self.commit()
+    def note_size(self, w, h):
+        msg = (f"Set the OBS source to {round(w * 2)} x {round(h * 2)} for a sharp picture." if self.style_["fit"]
+               else f"Draws at {round(w)} x {round(h)}.")
+        if self.size_text.text() != msg:
+            self.size_text.setText(msg)
 
     def pick_color(self, key):
-        current = self.style.get(key) or self.app.accent_color()
-        _, hexcolor = colorchooser.askcolor(color=current, parent=self, title="Pick a color")
-        if hexcolor:
-            self.style[key] = hexcolor
-            self._update_controls()
+        c = QColorDialog.getColor(QColor(self.style_[key] or T.stream_accent), self, "Pick a color")
+        if c.isValid():
+            self.style_[key] = c.name()
             self.commit()
+            self.build()
 
     def reset(self):
-        self.style = ov.merge_style({})
-        self.layout_dd.set(self.style["layout"])
-        self.pos_dd.set(self.style["stats_pos"])
-        self.align_dd.set(self.style["align"])
-        self.border_sw.set(self.style["border"])
-        self.fit_sw.set(self.style["fit"])
-        for k, t in self.stat_toggles.items():
-            t.set(k in self.style["stats"])
-        self._refresh_sliders()
-        self._update_controls()
+        self.style_ = ov.merge_style({})
+        self.build()
         self.commit()
 
-    def _refresh_sliders(self):
-        def walk(w):
-            for c in w.winfo_children():
-                if isinstance(c, MarkerSlider) and hasattr(c, "_readout"):
-                    key = c._key
-                    c.set(self.style[key])
-                    c._readout.config(text=f"{self.style[key]}{c._unit}")
-                walk(c)
-        walk(self)
-
-    def _update_controls(self):
-        for key, c in self.swatches.items():
-            c.delete("all")
-            color = self.style.get(key) or self.app.accent_color()
-            aa.rrect(c, 2, 2, S(28), S(28), S(7), color, T.outline_strong, bg=T.bg)
-        self.cols.configure(cursor="hand2" if self.style["layout"] == "grid" else "arrow")
-
-    # ---------------- preview geometry ----------------
-    def _content(self, normalize=True):
-        """Layout in base px (like the page), incl. stats block."""
-        st = self.style
-        size, gap = st["key_size"], st["gap"]
-        keys = ov.compute_layout(self.keys(), st, normalize)
-        kw = max([k["x"] * (size + gap) + k["w"] * size + (k["w"] - 1) * gap for k in keys] or [0])
-        kh = max([k["y"] * (size + gap) + size for k in keys] or [0])
-        stats = st["stats"] if st["stats_pos"] != "hidden" else []
-        sbox_w, sbox_h = max(size * 1.1, size * 0.9), size * 0.95
-        n = len(stats)
-        if st["stats_pos"] in ("left", "right"):
-            sw, sh = (sbox_w if n else 0), n * sbox_h + max(0, n - 1) * gap
-        else:
-            sw, sh = n * sbox_w + max(0, n - 1) * gap, (sbox_h if n else 0)
-        return keys, kw, kh, stats, sbox_w, sbox_h, sw, sh
-
-    def redraw(self):
-        c = self.canvas
-        c.delete("all")
-        W, H = c.winfo_width(), c.winfo_height()
-        if W < 10:
-            W, H = c.winfo_reqwidth(), c.winfo_reqheight()
-        st = self.style
-        size, gap = st["key_size"], st["gap"]
-        dragging = bool(self._drag and self._drag[3] is not None and self._frozen)
-        keys, kw, kh, stats, bw, bh, sw, sh = self._content(normalize=not dragging)
-        pos = st["stats_pos"]
-        between = gap if (stats and keys) else 0
-        if pos in ("left", "right"):
-            cw, ch = kw + between + sw, max(kh, sh)
-        else:
-            cw, ch = max(kw, sw), kh + between + sh
-        cw, ch = cw + 2 * gap, ch + 2 * gap
-        if dragging:
-            # Freeze the view while a key is dragged so nothing rescales or shifts under the cursor.
-            scale, ox, oy = self._frozen
-        else:
-            margin = S(20)
-            scale = min((W - 2 * margin) / max(1, cw), (H - 2 * margin) / max(1, ch), 2.0)
-            ox = (W - cw * scale) / 2 + gap * scale
-            oy = (H - ch * scale) / 2 + gap * scale
-            self._frozen = (scale, ox, oy)
-        if pos == "above":
-            kx, ky, sx, sy = ox, oy + (sh + between) * scale, ox, oy
-        elif pos == "left":
-            kx, ky, sx, sy = ox + (sw + between) * scale, oy, ox, oy
-        elif pos == "right":
-            kx, ky, sx, sy = ox, oy, ox + (kw + between) * scale, oy
-        else:
-            kx, ky, sx, sy = ox, oy, ox, oy + (kh + between) * scale
-        if pos in ("above", "below"):
-            # keys block and stats block line up per the Align setting, like the page
-            f = {"left": 0.0, "center": 0.5, "right": 1.0}.get(st["align"], 0.5)
-            inner = max(kw, sw)
-            kx += (inner - kw) * f * scale
-            sx += (inner - sw) * f * scale
-        self._scale, self._origin = scale, (kx, ky)
-
-        key_fill = blend(PREVIEW_BG, st["key_color"], st["key_opacity"] / 100)
-        pressed = st["pressed_color"] or self.app.accent_color()
-        border = blend(key_fill, "#ffffff", 0.14) if st["border"] else None
-        radius = min(st["radius"], size / 2) * scale
-        font_px = max(6, int(size * 0.27 * st["font"] / 100 * scale))
-        self._rects = []
-        grabbed = self._drag[0] if self._drag else None
-        for k in sorted(keys, key=lambda k: k["id"] == grabbed):   # dragged key is drawn on top
-            x1 = kx + k["x"] * (size + gap) * scale
-            y1 = ky + k["y"] * (size + gap) * scale
-            x2 = x1 + (k["w"] * size + (k["w"] - 1) * gap) * scale
-            y2 = y1 + size * scale
-            down = self._hover == k["id"] or (self._drag and self._drag[0] == k["id"])
-            fill = pressed if down else key_fill
-            aa.rrect(c, x1, y1, x2, y2, radius, fill, pressed if down else border, max(1, int(scale)), bg=PREVIEW_BG)
-            c.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=k["label"], fill="#ffffff" if down else st["text_color"],
-                          font=("Segoe UI Semibold", -font_px))
-            self._rects.append((x1, y1, x2, y2, k["id"]))
-        names = dict(ov.STATS)
-        for i, s in enumerate(stats):
-            if pos in ("left", "right"):
-                x1, y1 = sx, sy + i * (bh + gap) * scale
-            else:
-                x1, y1 = sx + i * (bw + gap) * scale, sy
-            x2, y2 = x1 + bw * scale, y1 + bh * scale
-            aa.rrect(c, x1, y1, x2, y2, radius, key_fill, border, max(1, int(scale)), bg=PREVIEW_BG)
-            c.create_text((x1 + x2) / 2, y1 + (y2 - y1) * 0.42, text="0", fill=st["text_color"],
-                          font=("Segoe UI Semibold", -max(6, int(font_px * 1.3))))
-            c.create_text((x1 + x2) / 2, y1 + (y2 - y1) * 0.78, text=names[s].upper(), fill=blend(st["text_color"], PREVIEW_BG, 0.35),
-                          font=("Segoe UI", -max(5, int(font_px * 0.62))))
-        if not keys:
-            c.create_text(W / 2, H / 2, text="Add watched inputs to see them here", fill=T.faint, font=F["small"])
-        # Suggested OBS source size: 2x the content keeps it crisp when scaled down.
-        bw_px, bh_px = int(cw * 2), int(ch * 2)
-        self.size_hint.config(text=f"OBS Browser source size: about {bw_px} × {bh_px} looks sharp. "
-                                   "Resize the source with its Width/Height properties rather than dragging "
-                                   "its corners." if st["fit"] else
-                              f"Fit is off: the overlay draws at {int(cw)} × {int(ch)} px.")
-
-    # ---------------- interaction ----------------
-    def _key_at(self, x, y):
-        for x1, y1, x2, y2, ident in reversed(self._rects):   # topmost key first
-            if x1 <= x <= x2 and y1 <= y <= y2:
-                return ident
-        return None
-
-    def _set_hover(self, ident):
-        if ident != self._hover:
-            self._hover = ident
-            self.canvas.configure(cursor="fleur" if ident else "")
-            self.redraw()
-
-    def _motion(self, e):
-        if not self._drag:
-            self._set_hover(self._key_at(e.x, e.y))
-
-    def _press(self, e):
-        ident = self._key_at(e.x, e.y)
-        if ident:
-            self._drag = (ident, e.x, e.y, None)
-
-    def _drag_move(self, e):
-        if not self._drag:
-            return
-        ident, x0, y0, start = self._drag
-        st = self.style
-        if start is None:
-            # First move: freeze the current arrangement as a custom layout.
-            current = {k["id"]: [k["x"], k["y"]] for k in ov.compute_layout(self.keys(), st)}
-            if st["layout"] != "custom" or ident not in st["positions"]:
-                st["positions"] = current
-                st["layout"] = "custom"
-                self.layout_dd.set("custom")
-            start = list(st["positions"][ident])
-            self._drag = (ident, x0, y0, start)
-        unit = (st["key_size"] + st["gap"]) * self._scale
-        nx = round((start[0] + (e.x - x0) / unit) / SNAP) * SNAP
-        ny = round((start[1] + (e.y - y0) / unit) / SNAP) * SNAP
-        if [nx, ny] != st["positions"].get(ident):
-            st["positions"][ident] = [nx, ny]
-            self.redraw()
-
-    def _release(self, e):
-        moved = bool(self._drag and self._drag[3] is not None)
-        self._drag = None
-        if moved:
-            # Re-anchor the arrangement at the top-left now that the drag is over.
-            pos = self.style["positions"]
-            if pos:
-                mx, my = min(p[0] for p in pos.values()), min(p[1] for p in pos.values())
-                for p in pos.values():
-                    p[0] -= mx
-                    p[1] -= my
-            self.commit()
-
-    def _right(self, e):
-        ident = self._key_at(e.x, e.y)
-        if not ident:
-            return
-        cur = self.style["keys"].get(ident) or {}
-        w = ov.key_width(self.style, ident)
-        items = [{"header": True, "label": input_label(ident)},
-                 {"label": "Rename…", "command": lambda: self.rename(ident)}]
+    def key_menu(self, ident, at):
+        cur = self.style_["keys"].get(ident) or {}
+        w = ov.key_width(self.style_, ident)
+        items = [("Rename", lambda: ask_name(self, "Rename key", cur.get("label") or input_label(ident),
+                                             lambda v: self.set_key(ident, label=v or None),
+                                             lambda v: "Keep it under 16 characters" if len(v) > 16 else None))]
         if cur.get("label"):
-            items.append({"label": "Use the key's name", "command": lambda: self.set_key(ident, label=None)})
-        items.append({"header": True, "label": "Width"})
-        for val, text in ((1, "1 key"), (1.5, "1.5 keys"), (2, "2 keys"), (3, "3 keys"), (4, "4 keys")):
-            items.append({"label": text, "checked": w == val, "command": lambda v=val: self.set_key(ident, w=v)})
-        PopupMenu(self, items, e.x_root, e.y_root, min_width=S(170))
-
-    def rename(self, ident):
-        cur = (self.style["keys"].get(ident) or {}).get("label") or input_label(ident)
-        PromptDialog(self, "Rename key", f"Text shown on the overlay for {input_label(ident)}:", initial=cur,
-                     validate=lambda v: None if len(v) <= 16 else "Keep it under 16 characters",
-                     on_ok=lambda v: self.set_key(ident, label=v or None))
+            items.append(("Use its real name", lambda: self.set_key(ident, label=None)))
+        items.append(None)
+        items += [(f"{v:g} key{'' if v == 1 else 's'} wide", lambda v=v: self.set_key(ident, w=v), {"checked": w == v})
+                  for v in (1, 1.5, 2, 3, 4)]
+        self._menu = menu(self, items)
+        self._menu.popup(at)
 
     def set_key(self, ident, **changes):
-        cur = dict(self.style["keys"].get(ident) or {})
-        cur.update(changes)
+        cur = {**(self.style_["keys"].get(ident) or {}), **changes}
         if not cur.get("label") and cur.get("w", 1) == 1:
-            self.style["keys"].pop(ident, None)
+            self.style_["keys"].pop(ident, None)
         else:
-            self.style["keys"][ident] = cur
+            self.style_["keys"][ident] = cur
         self.commit()

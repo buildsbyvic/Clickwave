@@ -1,1181 +1,890 @@
-"""Custom themed Tk widgets, canvas-drawn with antialiased shapes."""
+"""Reusable controls, drawn to match the theme."""
 
-import collections
-import tkinter as tk
-import tkinter.font as tkfont
+import math
+import time
 
-from . import aa
-from .theme import ACCENTS, F, I, S, T, blend, scale
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QFontMetrics, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (
+    QAbstractButton, QComboBox, QDialog, QFrame, QHBoxLayout, QLabel, QLayout, QLineEdit, QMenu, QPushButton,
+    QScrollArea, QSizePolicy, QToolTip, QVBoxLayout, QWidget,
+)
 
-_font_cache = {}
-
-
-def measure(font, text):
-    f = _font_cache.get(font)
-    if f is None:
-        f = _font_cache[font] = tkfont.Font(font=font)
-    return f.measure(text)
+from .icons import icon, pixmap
+from .theme import T, blend, font
 
 
-def ellipsize(font, text, width):
-    if measure(font, text) <= width:
-        return text
-    while text and measure(font, text + "…") > width:
-        text = text[:-1]
-    return text + "…"
+def text(value="", role=None, wrap=False):
+    lab = QLabel(value)
+    lab.setTextFormat(Qt.PlainText)
+    if role:
+        lab.setProperty("role", role)
+    lab.setWordWrap(wrap)
+    return lab
 
 
-def label(parent, text, font="body", fg=None, **kw):
-    return tk.Label(parent, text=text, font=F[font], bg=parent["bg"], fg=fg or T.text, **kw)
+def recolor(label, color):
+    label.setStyleSheet(f"color: {color};" if color else "")
 
 
-def link(parent, text, command, font="small", fg=None):
-    base = fg or T.muted
-    lbl = label(parent, text, font=font, fg=base, cursor="hand2")
-    lbl.bind("<Enter>", lambda e: lbl.config(fg=T.accent_hover))
-    lbl.bind("<Leave>", lambda e: lbl.config(fg=base))
-    lbl.bind("<ButtonRelease-1>", lambda e: command())
-    return lbl
+def button(label="", on_click=None, icon_name=None, kind=None, tip=None):
+    b = QPushButton(f" {label}" if icon_name and label else label)
+    b.setCursor(Qt.PointingHandCursor)
+    # Tab reaches it, but a click never leaves focus behind: the keys you play with must not press it.
+    b.setFocusPolicy(Qt.TabFocus)
+    b.setAutoDefault(False)
+    if kind:
+        b.setProperty("kind", kind)
+    if icon_name:
+        b.setIcon(icon(icon_name, T.on_accent if kind == "primary" else (T.bad if kind == "danger" else T.text), 16))
+        b.setIconSize(QSize(16, 16))
+    if tip:
+        b.setToolTip(tip)
+        b.setAccessibleName(tip)
+    if on_click:
+        b.clicked.connect(lambda *_: on_click())
+    return b
 
 
-def separator(parent):
-    return tk.Frame(parent, height=1, bg=T.border)
+def set_kind(b, kind):
+    if b.property("kind") != kind:
+        b.setProperty("kind", kind)
+        b.style().unpolish(b)
+        b.style().polish(b)
 
 
-def is_descendant(widget, ancestor):
-    while widget is not None:
-        if widget is ancestor:
-            return True
-        widget = getattr(widget, "master", None)
-    return False
+class Help(QLabel):
+    """A small ? that explains a setting only when you ask."""
+
+    def __init__(self, tip):
+        super().__init__()
+        self.setPixmap(pixmap("help", T.faint, 15, 2.0))
+        self.setToolTip(f"<div style='max-width:260px'>{tip}</div>")
+        self.setAccessibleName(tip)
+
+    def mousePressEvent(self, e):
+        QToolTip.showText(e.globalPosition().toPoint(), self.toolTip(), self)
 
 
-def round_window(window):
-    """Native rounded corners + shadow on Windows 11 popups."""
+class Card(QFrame):
+    def __init__(self, title=None, name="card", margin=16, spacing=12):
+        super().__init__()
+        self.setObjectName(name)
+        self.box = QVBoxLayout(self)
+        self.box.setContentsMargins(margin, margin - 2, margin, margin)
+        self.box.setSpacing(spacing)
+        self.head = None
+        if title is not None:
+            self.head = QHBoxLayout()
+            self.head.setSpacing(8)
+            self.title = text(title, "head")
+            self.head.addWidget(self.title)
+            self.head.addStretch(1)
+            self.box.addLayout(self.head)
+
+    def row(self, label, control=None, help=None):
+        line = QHBoxLayout()
+        line.setSpacing(6)
+        lab = text(label)
+        line.addWidget(lab)
+        if help:
+            line.addWidget(Help(help))
+        line.addStretch(1)
+        if control is not None:
+            if hasattr(control, "setAccessibleName") and not control.accessibleName():
+                control.setAccessibleName(label)
+            line.addWidget(control)
+        self.box.addLayout(line)
+        return lab
+
+
+class Page(QScrollArea):
+    """A scrolling page. Its content lives in self.col."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("page_view")
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setFocusPolicy(Qt.NoFocus)
+        body = QWidget()
+        body.setObjectName("page")
+        self.col = QVBoxLayout(body)
+        self.col.setContentsMargins(20, 4, 14, 20)
+        self.col.setSpacing(12)
+        self.setWidget(body)
+        self.viewport().setAutoFillBackground(False)
+
+
+class Toggle(QAbstractButton):
+    def __init__(self, on=False, changed=None):
+        super().__init__()
+        self.setCheckable(True)
+        self.setChecked(on)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self._pos = float(on)
+        self._anim = QVariantAnimation(self, duration=110)
+        self._anim.valueChanged.connect(self._step)
+        self.toggled.connect(self._slide)
+        if changed:
+            self.clicked.connect(lambda v: changed(v))
+
+    def sizeHint(self):
+        return QSize(42, 24)
+
+    def _slide(self, on):
+        if not self.isVisible():
+            self._pos = float(on)
+            return
+        self._anim.stop()
+        self._anim.setStartValue(self._pos)
+        self._anim.setEndValue(float(on))
+        self._anim.start()
+
+    def _step(self, v):
+        self._pos = v
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(1, 2, 40, 20)
+        p.setPen(QPen(QColor(T.text), 2) if self.hasFocus() else Qt.NoPen)
+        p.setBrush(QColor(blend(T.track, T.accent, self._pos)))
+        p.drawRoundedRect(r, 10, 10)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(blend(T.text if T.dark else "#ffffff", T.on_accent, self._pos)))
+        p.drawEllipse(QPointF(11 + 20 * self._pos, 12), 7, 7)
+
+
+class Slider(QWidget):
+    """Label, value and track in one. Double-click goes back to the default; the wheel is left to the page."""
+    changed = Signal(int)
+
+    def __init__(self, label, lo, hi, value, default=None, fmt="{}%", on_change=None, center=None, help=None, ends=None):
+        super().__init__()
+        self.label, self.lo, self.hi, self.default = label, lo, hi, default
+        self.fmt = fmt if callable(fmt) else fmt.format
+        self.center = center          # where the fill starts from (None = the left end)
+        self.ends = ends              # optional (left, right) captions
+        self._v = max(lo, min(hi, value))
+        self._drag = False
+        self.setMinimumWidth(150)
+        self.setFixedHeight(56 if ends else 44)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setAccessibleName(label)
+        self.setMouseTracking(True)
+        if help:
+            self.setToolTip(f"<div style='max-width:260px'>{help}</div>")
+        if on_change:
+            self.changed.connect(on_change)
+
+    def value(self):
+        return self._v
+
+    def set(self, v):
+        v = max(self.lo, min(self.hi, int(v)))
+        if v != self._v:
+            self._v = v
+            self.update()
+
+    def _user(self, v):
+        v = max(self.lo, min(self.hi, int(round(v))))
+        if v != self._v:
+            self._v = v
+            self.update()
+            self.changed.emit(v)
+
+    def _x(self, v):
+        return 8 + (self.width() - 16) * (v - self.lo) / (self.hi - self.lo)
+
+    def _from_x(self, x):
+        v = self.lo + (x - 8) / max(1, self.width() - 16) * (self.hi - self.lo)
+        for stop in (self.default, self.center):          # gentle detents
+            if stop is not None and abs(self._x(stop) - x) < 6:
+                return stop
+        return v
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and e.position().y() > 18:
+            self._drag = True
+            self._user(self._from_x(e.position().x()))
+
+    def mouseMoveEvent(self, e):
+        if self._drag:
+            self._user(self._from_x(e.position().x()))
+
+    def mouseReleaseEvent(self, e):
+        self._drag = False
+
+    def mouseDoubleClickEvent(self, e):
+        if self.default is not None:
+            self._drag = False
+            self._user(self.default)
+
+    def wheelEvent(self, e):
+        e.ignore()
+
+    def keyPressEvent(self, e):
+        step = max(1, (self.hi - self.lo) // 40)
+        moves = {Qt.Key_Left: -step, Qt.Key_Down: -step, Qt.Key_Right: step, Qt.Key_Up: step,
+                 Qt.Key_PageDown: -step * 5, Qt.Key_PageUp: step * 5}
+        if e.key() in moves:
+            self._user(self._v + moves[e.key()])
+        elif e.key() == Qt.Key_Home:
+            self._user(self.lo)
+        elif e.key() == Qt.Key_End:
+            self._user(self.hi)
+        else:
+            super().keyPressEvent(e)
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w = self.width()
+        dim = not self.isEnabled()
+        p.setFont(font(13))
+        p.setPen(QColor(T.faint if dim else T.text))
+        p.drawText(QRectF(1, 0, w - 2, 20), Qt.AlignLeft | Qt.AlignVCenter, self.label)
+        p.setFont(font(13, 600))
+        p.setPen(QColor(T.faint if dim else T.muted))
+        p.drawText(QRectF(0, 0, w - 1, 20), Qt.AlignRight | Qt.AlignVCenter, self.fmt(self._v))
+        y = 32
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(T.track))
+        p.drawRoundedRect(QRectF(1, y - 3, w - 2, 6), 3, 3)
+        a, b = sorted((self._x(self.lo if self.center is None else self.center), self._x(self._v)))
+        if self.center is None:
+            a = 1
+        p.setBrush(QColor(T.track if dim else T.accent))
+        if b - a > 1:
+            p.drawRoundedRect(QRectF(a, y - 3, b - a, 6), 3, 3)
+        if self.center is not None:
+            p.setBrush(QColor(T.faint))
+            p.drawRoundedRect(QRectF(self._x(self.center) - 1, y - 6, 2, 12), 1, 1)
+        x = self._x(self._v)
+        p.setBrush(QColor(T.card))
+        p.setPen(QPen(QColor(T.text if self.hasFocus() else (T.faint if dim else T.accent)), 3))
+        p.drawEllipse(QPointF(x, y), 6.5, 6.5)
+        if self.ends:
+            p.setFont(font(12))
+            p.setPen(QColor(T.faint))
+            p.drawText(QRectF(1, 40, w - 2, 16), Qt.AlignLeft | Qt.AlignVCenter, self.ends[0])
+            p.drawText(QRectF(1, 40, w - 2, 16), Qt.AlignRight | Qt.AlignVCenter, self.ends[1])
+
+
+class Select(QComboBox):
+    """Dropdown of (value, label). The wheel never changes it by accident."""
+
+    def __init__(self, options=(), value=None, on_change=None, width=None):
+        super().__init__()
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(8)
+        self.setMaxVisibleItems(16)
+        self.view().setTextElideMode(Qt.ElideRight)
+        if width:
+            self.setFixedWidth(width)
+        self._on_change = on_change
+        self.set(value, options)
+        self.activated.connect(lambda i: self._on_change and self._on_change(self.itemData(i)[0]))
+
+    def set(self, value, options=None, missing=None):
+        if options is not None:
+            self.clear()
+            for v, label in options:
+                self.addItem(label, (v,))          # boxed, so None is a normal value
+        for i in range(self.count()):
+            if self.itemData(i)[0] == value:
+                self.setCurrentIndex(i)
+                return
+        if missing:
+            self.insertItem(0, missing, (value,))
+            self.setCurrentIndex(0)
+
+    def showPopup(self):
+        widest = max((self.fontMetrics().horizontalAdvance(self.itemText(i)) for i in range(self.count())), default=0)
+        self.view().setMinimumWidth(min(460, max(self.width(), widest + 48)))
+        super().showPopup()
+
+    def wheelEvent(self, e):
+        e.ignore()
+
+    def paintEvent(self, e):
+        super().paintEvent(e)
+        p = QPainter(self)
+        p.drawPixmap(self.width() - 25, (self.height() - 14) // 2, pixmap("down", T.muted, 14, 2.0))
+
+
+class FlowLayout(QLayout):
+    """Left-to-right, wrapping."""
+
+    def __init__(self, parent=None, gap=8):
+        super().__init__(parent)
+        self._items, self._gap = [], gap
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, w):
+        return self._place(w, None)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._place(rect.width(), rect)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize()
+        for it in self._items:
+            size = size.expandedTo(it.minimumSize())
+        return size
+
+    def _place(self, width, rect):
+        x = y = row = 0
+        for it in self._items:
+            hint = it.sizeHint()
+            if x and x + hint.width() > width:
+                x, y, row = 0, y + row + self._gap, 0
+            if rect is not None:
+                it.setGeometry(QRectF(rect.x() + x, rect.y() + y, min(hint.width(), width), hint.height()).toRect())
+            x += hint.width() + self._gap
+            row = max(row, hint.height())
+        return y + row
+
+
+def clear_layout(layout):
+    while layout.count():
+        item = layout.takeAt(0)
+        if item.widget():
+            item.widget().hide()
+            item.widget().deleteLater()
+        elif item.layout():
+            clear_layout(item.layout())
+
+
+class Chip(QFrame):
+    """A name with an x."""
+
+    def __init__(self, label, on_remove=None, tip="Remove"):
+        super().__init__()
+        self.setObjectName("chip")
+        self.setStyleSheet(f"#chip {{ background: {T.raised}; border-radius: 8px; }}")
+        line = QHBoxLayout(self)
+        line.setContentsMargins(12, 2, 4 if on_remove else 12, 2)
+        line.setSpacing(4)
+        line.addWidget(text(label))
+        if on_remove:
+            line.addWidget(button("", on_remove, "close", "iconflat", tip))
+        else:
+            self.setMinimumHeight(34)
+
+
+class Keycap(QAbstractButton):
+    """A real-looking key: sinks and lights up while the key is held."""
+
+    def __init__(self, label, wide=False, plus=False, marked=False):
+        super().__init__()
+        self.label, self.plus, self.marked = label, plus, marked
+        self.down = False
+        self.listening = False
+        self.setCheckable(not plus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setAccessibleName("Add a key" if plus else label)
+        w = QFontMetrics(font(17, 600)).horizontalAdvance(label) + 34
+        self.setFixedSize(max(66, w), 66)
+
+    def set_down(self, down):
+        if down != self.down:
+            self.down = down
+            self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        r = QRectF(2, 2, w - 4, h - 4)
+        if self.plus:
+            hot = self.listening or self.underMouse()
+            p.setPen(QPen(QColor(T.accent if hot else T.faint), 1.5, Qt.DashLine))
+            p.setBrush(QColor(T.accent_soft) if self.listening else Qt.NoBrush)
+            p.drawRoundedRect(r, 12, 12)
+            if self.listening:
+                p.setFont(font(13, 600))
+                p.setPen(QColor(T.accent))
+                p.drawText(r, Qt.AlignCenter, self.label)
+            else:
+                p.drawPixmap(int(w / 2 - 10), int(h / 2 - 10), pixmap("add", T.accent if hot else T.muted, 20, 2.0))
+            return
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(T.cap_side))
+        p.drawRoundedRect(r, 12, 12)
+        top = QRectF(r.x(), r.y() + (4 if self.down else 0), r.width(), r.height() - 6)
+        face = T.accent if self.down else (blend(T.cap, T.text, 0.06) if self.underMouse() else T.cap)
+        p.setBrush(QColor(face))
+        p.drawRoundedRect(top, 11, 11)
+        if self.isChecked() or self.hasFocus():
+            p.setPen(QPen(QColor(T.accent if self.isChecked() else T.text), 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(top.adjusted(1, 1, -1, -1), 10, 10)
+        p.setFont(font(17, 600))
+        p.setPen(QColor(T.on_accent if self.down else T.text))
+        p.drawText(top, Qt.AlignCenter, self.label)
+        if self.marked and not self.down:            # has its own sound, level or side
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(T.accent))
+            p.drawEllipse(QPointF(top.right() - 11, top.top() + 11), 3, 3)
+
+
+class Wave(QWidget):
+    """Live waveform: every click you make, drawn as it plays. Only animates while something is moving."""
+    SPAN = 2.4
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(132)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._clips = []
+        self.message = None          # (big, small) shown in the middle
+        self.live = False
+        self._timer = QTimer(self, interval=16)
+        self._timer.setTimerType(Qt.PreciseTimer)
+        self._timer.timeout.connect(self._frame)
+
+    def push(self, outline, gain, at):
+        self._clips.append((at, outline, gain))
+        if len(self._clips) > 160:
+            del self._clips[:40]
+        if self.isVisible() and not self._timer.isActive():
+            self._timer.start()
+
+    def _frame(self):
+        now = time.perf_counter()
+        self._clips = [c for c in self._clips if now - c[0] < self.SPAN + 0.2]
+        if not self._clips or not self.isVisible():
+            self._timer.stop()
+        self.update()
+
+    def say(self, big=None, small=""):
+        msg = (big, small) if big else None
+        if msg != self.message:
+            self.message = msg
+            self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(T.well))
+        p.drawRoundedRect(QRectF(0, 0, w, h), 10, 10)
+        now, mid = time.perf_counter(), h / 2
+        step, n = 5, int((w - 24) / 5)
+        levels = [0.0] * n
+        per = self.SPAN / n
+        for at, outline, gain in self._clips:
+            first = n - 1 - int((now - at) / per)
+            k = max(1, len(outline))
+            # one click is a few bars wide: a tall one and its ring
+            for j in range(4):
+                i = first + j
+                if 0 <= i < n:
+                    seg = outline[int(k * j / 4):max(int(k * j / 4) + 1, int(k * (j + 1) / 4))]
+                    levels[i] = max(levels[i], (max(seg) if seg else 0.0) * gain)
+        quiet, loud = QColor(T.track), QColor(T.accent)
+        for i, v in enumerate(levels):
+            x = 12 + i * step
+            if v <= 0.002:
+                p.setBrush(quiet)
+                p.drawRoundedRect(QRectF(x, mid - 1.5, 3, 3), 1.5, 1.5)
+            else:
+                y = max(3.0, min(1.0, v ** 0.6 * 1.05) * (h / 2 - 12))
+                p.setBrush(loud)
+                p.drawRoundedRect(QRectF(x, mid - y, 3, 2 * y), 1.5, 1.5)
+        if self.message:
+            veil = QColor(T.well)
+            veil.setAlpha(205)
+            p.setBrush(veil)
+            p.drawRoundedRect(QRectF(0, 0, w, h), 10, 10)
+            big, small = self.message
+            p.setPen(QColor(T.text))
+            p.setFont(font(22, 600))
+            p.drawText(QRectF(0, 0, w, h - (26 if small else 0)), Qt.AlignCenter, big)
+            if small:
+                p.setFont(font(13))
+                p.setPen(QColor(T.muted))
+                p.drawText(QRectF(0, mid + 8, w, 24), Qt.AlignCenter, small)
+
+
+class Outline(QWidget):
+    """Tiny still waveform on a sound card."""
+
+    def __init__(self, points, color):
+        super().__init__()
+        self.points, self.color = points, color
+        self.setFixedHeight(30)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, _):
+        if not self.points:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(self.color))
+        n = max(1, (self.width() + 2) // 5)
+        top = max(self.points) or 1
+        for i in range(n):
+            a = int(i * len(self.points) / n)
+            v = max(self.points[a:max(a + 1, int((i + 1) * len(self.points) / n))] or [0]) / top
+            y = max(1.5, v ** 0.6 * 14)
+            p.drawRoundedRect(QRectF(i * 5, 15 - y, 3, 2 * y), 1.5, 1.5)
+
+
+class NavButton(QAbstractButton):
+    def __init__(self, icon_name, label):
+        super().__init__()
+        self.icon_name, self.label = icon_name, label
+        self.setCheckable(True)
+        self.setAutoExclusive(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setAccessibleName(label)
+        self.setFixedSize(76, 62)
+        self.dot = None
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        on = self.isChecked()
+        if on or self.underMouse() or self.hasFocus():
+            p.setPen(QPen(QColor(T.accent), 2) if self.hasFocus() else Qt.NoPen)
+            p.setBrush(QColor(T.accent_soft if on else T.raised))
+            p.drawRoundedRect(QRectF(7, 3, 62, 56), 11, 11)
+        color = T.accent if on else T.muted
+        p.drawPixmap(28, 11, pixmap(self.icon_name, color, 20, self.devicePixelRatioF()))
+        p.setFont(font(12, 600 if on else 400))
+        p.setPen(QColor(T.text if on else T.muted))
+        p.drawText(QRectF(0, 34, 76, 20), Qt.AlignCenter, self.label)
+        if self.dot:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(self.dot))
+            p.drawEllipse(QPointF(54, 13), 4, 4)
+
+
+class Swatches(QWidget):
+    def __init__(self, colors, value, on_pick):
+        super().__init__()
+        line = QHBoxLayout(self)
+        line.setContentsMargins(0, 0, 0, 0)
+        line.setSpacing(6)
+        for name, color in colors:
+            b = QPushButton()
+            b.setFocusPolicy(Qt.TabFocus)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setAccessibleName(name)
+            b.setToolTip(name.title())
+            ring = T.text if name == value else color
+            b.setStyleSheet(f"QPushButton {{ background: {color}; border: 3px solid {ring}; border-radius: 12px; padding: 0;"
+                            f" min-width: 18px; max-width: 18px; min-height: 18px; max-height: 18px; }}")
+            b.clicked.connect(lambda _=False, n=name: on_pick(n))
+            line.addWidget(b)
+
+
+class Graph(QWidget):
+    """CPS over one session. Hover for the value."""
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(140)
+        self.setMouseTracking(True)
+        self.points, self.step, self._hover = [], 1, None
+
+    def set(self, points, step):
+        self.points, self.step, self._hover = list(points), step, None
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        self._hover = e.position().x()
+        self.update()
+
+    def leaveEvent(self, e):
+        self._hover = None
+        self.update()
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        pts = self.points
+        w, h = self.width(), self.height()
+        left, base, top = 26, h - 20, 10
+        if len(pts) < 2:
+            p.setPen(QColor(T.muted))
+            p.drawText(self.rect(), Qt.AlignCenter, "Too short to graph")
+            return
+        hi = max(4, max(pts))
+        tick = next(t for t in (2, 5, 10, 20, 50, 100, 200, 1000) if hi / t <= 4)
+        hi = math.ceil(hi / tick) * tick
+        p.setFont(font(12))
+        for v in range(0, hi + 1, tick):
+            y = base - (base - top) * v / hi
+            p.setPen(QPen(QColor(T.line), 1))
+            p.drawLine(QPointF(left, y), QPointF(w, y))
+            p.setPen(QColor(T.faint))
+            p.drawText(QRectF(0, y - 9, left - 6, 18), Qt.AlignRight | Qt.AlignVCenter, str(v))
+
+        def at(i):
+            return QPointF(left + (w - left - 2) * i / (len(pts) - 1), base - (base - top) * pts[i] / hi)
+        path = QPainterPath(at(0))
+        for i in range(1, len(pts)):
+            path.lineTo(at(i))
+        area = QPainterPath(path)
+        area.lineTo(w - 2, base)
+        area.lineTo(left, base)
+        grad = QLinearGradient(0, top, 0, base)
+        c = QColor(T.accent)
+        c.setAlpha(90)
+        grad.setColorAt(0, c)
+        c.setAlpha(5)
+        grad.setColorAt(1, c)
+        p.fillPath(area, grad)
+        p.setPen(QPen(QColor(T.accent), 2))
+        p.drawPath(path)
+        total = round(len(pts) * self.step)
+        p.setPen(QColor(T.faint))
+        p.drawText(QRectF(left, h - 17, 80, 17), Qt.AlignLeft, "0:00")
+        p.drawText(QRectF(w - 82, h - 17, 80, 17), Qt.AlignRight, f"{total // 60}:{total % 60:02d}")
+        if self._hover is not None and self._hover >= left:
+            i = max(0, min(len(pts) - 1, round((self._hover - left) / max(1, w - left - 2) * (len(pts) - 1))))
+            q = at(i)
+            p.setBrush(QColor(T.text))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(q, 4, 4)
+            sec = round(i * self.step)
+            label = f"{pts[i]} CPS at {sec // 60}:{sec % 60:02d}"
+            tw = p.fontMetrics().horizontalAdvance(label) + 14
+            x = max(left, min(w - tw, q.x() - tw / 2))
+            y = q.y() - 30 if q.y() > 40 else q.y() + 10
+            p.setBrush(QColor(T.raised))
+            p.drawRoundedRect(QRectF(x, y, tw, 22), 6, 6)
+            p.setPen(QColor(T.text))
+            p.drawText(QRectF(x, y, tw, 22), Qt.AlignCenter, label)
+
+
+class Bars(QWidget):
+    """Clicks per day."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(120)
+        self.setMouseTracking(True)
+        self.data, self._hover = [], None
+
+    def set(self, data):
+        self.data = data
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        i = int(e.position().x() / max(1, self.width()) * len(self.data)) if self.data else None
+        if i != self._hover:
+            self._hover = i
+            self.update()
+
+    def leaveEvent(self, e):
+        self._hover = None
+        self.update()
+
+    def paintEvent(self, _):
+        if not self.data:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        n, w, base = len(self.data), self.width(), self.height() - 20
+        top = max((v for _, v in self.data), default=0) or 1
+        slot = w / n
+        p.setFont(font(12))
+        for i, (day, v) in enumerate(self.data):
+            x = i * slot
+            bh = (base - 20) * v / top
+            hot = i == self._hover or i == n - 1
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(T.accent if v and hot else (blend(T.card, T.accent, 0.55) if v else T.track)))
+            p.drawRoundedRect(QRectF(x + slot * 0.18, base - max(3, bh), slot * 0.64, max(3, bh)), 3, 3)
+            p.setPen(QColor(T.text if hot else T.faint))
+            p.drawText(QRectF(x, base + 3, slot, 17), Qt.AlignCenter, "MTWTFSS"[day.tm_wday])
+            if v and hot:
+                p.drawText(QRectF(x - 30, base - bh - 19, slot + 60, 17), Qt.AlignCenter, f"{v:,}")
+
+
+# ============================================================
+# Menus and dialogs
+# ============================================================
+
+def menu(parent, items):
+    """items: None = separator, or (label, function, {enabled, checked})."""
+    m = QMenu(parent)
+    for it in items:
+        if it is None:
+            m.addSeparator()
+            continue
+        label, fn, *rest = it
+        opt = rest[0] if rest else {}
+        act = m.addAction(label.replace("&", "&&"))
+        act.setEnabled(opt.get("enabled", True) and fn is not None)
+        if opt.get("checked"):
+            act.setIcon(icon("check", T.accent, 16))
+        if fn:
+            act.triggered.connect(lambda _=False, f=fn: f())
+    m.aboutToHide.connect(m.deleteLater)
+    return m
+
+
+def drop_menu(anchor, items, right=False):
+    m = menu(anchor, items)
+    at = anchor.mapToGlobal(anchor.rect().bottomRight() if right else anchor.rect().bottomLeft())
+    if right:
+        at.setX(at.x() - m.sizeHint().width())
+    m.popup(at)
+    return m
+
+
+class Dialog(QDialog):
+    def __init__(self, parent, title, width=420):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setModal(True)
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setMinimumWidth(width)
+        self.setFocusPolicy(Qt.ClickFocus)
+        self.box = QVBoxLayout(self)
+        self.box.setContentsMargins(20, 18, 20, 18)
+        self.box.setSpacing(12)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        paint_title_bar(self)
+        self.setFocus()             # not on the first button, which would look pre-selected
+
+    def buttons(self, *widgets, left=()):
+        line = QHBoxLayout()
+        line.setSpacing(8)
+        for w in left:
+            line.addWidget(w)
+        line.addStretch(1)
+        for w in widgets:
+            line.addWidget(w)
+        self.box.addLayout(line)
+
+    def present(self):
+        self.open()
+        return self
+
+
+def paint_title_bar(window):
     try:
-        import ctypes
-        hwnd = ctypes.c_void_p(int(window.wm_frame(), 16))
-        pref = ctypes.c_int(3)  # DWMWCP_ROUNDSMALL
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
-    except Exception:
+        from ..winutil import style_title_bar
+        style_title_bar(int(window.winId()), T.dark, T.rail, T.text)
+    except (ImportError, AttributeError, OSError):
         pass
 
 
-class _Canvas(tk.Canvas):
-    def __init__(self, parent, **kw):
-        kw.setdefault("bg", parent["bg"])
-        super().__init__(parent, highlightthickness=0, bd=0, **kw)
+def ask_name(parent, title, initial, on_ok, validate=None, ok="Save", hint=None):
+    d = Dialog(parent, title, 380)
+    if hint:
+        d.box.addWidget(text(hint, "muted", wrap=True))
+    edit = QLineEdit(initial)
+    edit.setAccessibleName(title)
+    d.box.addWidget(edit)
+    problem = text("")
+    recolor(problem, T.bad)
+    problem.hide()
+    d.box.addWidget(problem)
+    go = button(ok, None, kind="primary")
 
-    def size(self):
-        w, h = self.winfo_width(), self.winfo_height()
-        if w < 4:
-            w, h = int(self["width"]), int(self["height"])
-        return w, h
+    def check():
+        msg = validate(edit.text().strip()) if validate else (None if edit.text().strip() else "Give it a name")
+        go.setEnabled(not msg)
+        problem.setText(msg or "")
+        problem.setVisible(bool(msg))
+        return not msg
 
-
-# ============================================================
-# Containers
-# ============================================================
-
-class Card(_Canvas):
-    """A rounded panel. Put widgets in `.inner`."""
-
-    def __init__(self, parent, pad=14, radius=12):
-        super().__init__(parent, width=S(100), height=S(40))
-        self.pad, self.radius = S(pad), S(radius)
-        self.inner = tk.Frame(self, bg=T.card)
-        self._win = self.create_window(self.pad, self.pad, window=self.inner, anchor="nw")
-        self._size = (0, 0)
-        self.inner.bind("<Configure>", self._relayout, add="+")
-        self.bind("<Configure>", self._relayout, add="+")
-
-    def _relayout(self, _=None):
-        w = self.winfo_width()
-        if w < 4:
-            return
-        self.itemconfigure(self._win, width=max(1, w - 2 * self.pad))
-        h = self.inner.winfo_reqheight() + 2 * self.pad
-        if int(self["height"]) != h:
-            self.configure(height=h)
-        if self._size != (w, h):
-            self._size = (w, h)
-            self.delete("bg")
-            aa.rrect(self, 0, 0, w, h, self.radius, T.card, T.border, 1, tags="bg")
-            self.tag_lower("bg")
+    def accept():
+        if check():
+            value = edit.text().strip()
+            d.accept()
+            on_ok(value)
+    edit.textChanged.connect(lambda _: check())
+    edit.returnPressed.connect(accept)
+    go.clicked.connect(lambda *_: accept())
+    d.buttons(button("Cancel", d.reject), go)
+    check()
+    edit.selectAll()
+    d.present()
+    edit.setFocus()
+    return d
 
 
-class ScrollPage(tk.Frame):
-    """Vertically scrollable page with a slim auto-hiding scrollbar."""
-
-    def __init__(self, parent):
-        super().__init__(parent, bg=T.bg)
-        self.canvas = tk.Canvas(self, bg=T.bg, highlightthickness=0, bd=0, yscrollincrement=S(24))
-        self.bar = _Canvas(self, width=S(10), bg=T.bg)
-        self.inner = tk.Frame(self.canvas, bg=T.bg)
-        self._win = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
-        self.bar.pack(side="right", fill="y")
-        self.canvas.pack(side="left", fill="both", expand=True)
-        self.inner.bind("<Configure>", lambda e: self._update())
-        self.canvas.bind("<Configure>", self._on_canvas)
-        self.bar.bind("<ButtonPress-1>", self._bar_press)
-        self.bar.bind("<B1-Motion>", self._bar_drag)
-        self.bar.bind("<ButtonRelease-1>", lambda e: self._end_drag())
-        self.bar.bind("<Enter>", lambda e: self._set_hover(True))
-        self.bar.bind("<Leave>", lambda e: self._set_hover(False))
-        self._drag = None
-        self._hover = False
-
-    def _set_hover(self, h):
-        self._hover = h
-        self._draw_bar()
-
-    def _end_drag(self):
-        self._drag = None
-        self._draw_bar()
-
-    def _on_canvas(self, e):
-        self.canvas.itemconfigure(self._win, width=e.width)
-        self._update()
-
-    def _update(self):
-        h = max(self.inner.winfo_reqheight(), 1)
-        self.canvas.configure(scrollregion=(0, 0, self.canvas.winfo_width(), h))
-        self._draw_bar()
-
-    def overflow(self):
-        return self.inner.winfo_reqheight() > self.canvas.winfo_height() + 1
-
-    def scroll(self, delta):
-        if self.overflow():
-            self.canvas.yview_scroll(int(-delta / 120 * 2), "units")
-            self._draw_bar()
-
-    def scroll_to(self, fraction):
-        self.canvas.yview_moveto(fraction)
-        self._draw_bar()
-
-    def _draw_bar(self):
-        self.bar.delete("all")
-        if not self.overflow():
-            return
-        top, bottom = self.canvas.yview()
-        h, w = self.bar.winfo_height(), self.bar.winfo_width()
-        active = self._hover or self._drag
-        bw = S(6) if active else S(4)
-        x1 = (w - bw) // 2
-        y1, y2 = int(top * h) + S(4), int(bottom * h) - S(4)
-        if y2 - y1 > bw:
-            aa.rrect(self.bar, x1, y1, x1 + bw, y2, bw / 2, T.tick_strong if active else T.tick)
-
-    def _bar_press(self, e):
-        top, bottom = self.canvas.yview()
-        h = max(1, self.bar.winfo_height())
-        if not (top * h <= e.y <= bottom * h):
-            self.canvas.yview_moveto(e.y / h - (bottom - top) / 2)
-        self._drag = (e.y, self.canvas.yview()[0])
-        self._draw_bar()
-
-    def _bar_drag(self, e):
-        if self._drag:
-            y0, top0 = self._drag
-            self.canvas.yview_moveto(top0 + (e.y - y0) / max(1, self.bar.winfo_height()))
-            self._draw_bar()
+def confirm(parent, title, message, on_ok, ok="Delete", danger=True):
+    d = Dialog(parent, title, 380)
+    d.box.addWidget(text(message, wrap=True))
+    go = button(ok, lambda: (d.accept(), on_ok()), kind="danger" if danger else "primary")
+    d.buttons(button("Cancel", d.reject), go)
+    return d.present()
 
 
-# ============================================================
-# Controls
-# ============================================================
+def show_message(parent, title, message, fix="", link=None):
+    """link: (label, function)"""
+    d = Dialog(parent, title, 420)
+    d.box.addWidget(text(message, wrap=True))
+    if fix:
+        d.box.addWidget(text(fix, "muted", wrap=True))
+    left = (button(link[0], link[1], "open"),) if link else ()
+    d.buttons(button("OK", d.accept, kind="primary"), left=left)
+    return d.present()
 
-class RoundedButton(_Canvas):
-    """variant: default | primary | success | danger | ghost"""
 
-    def __init__(self, parent, text="", command=None, height=34, width=None, radius=9,
-                 font=None, fill=None, hover=None, press=None, fg=None, icon=None, variant="default"):
-        self._font = font or F["semi"]
-        self._text = text
-        self._icon = icon
-        if width is None:
-            width = self._content_width() / scale() + (26 if text else 18)
-        super().__init__(parent, height=S(height), width=S(width), cursor="hand2")
-        self.command = command
-        self._radius = S(radius)
-        self.variant = variant
-        self._custom = (fill, hover, press, fg)
-        self._hover = self._down = False
-        self.enabled = True
-        self.bind("<Configure>", lambda e: self._redraw())
-        self.bind("<Enter>", lambda e: self._set(hover=True))
-        self.bind("<Leave>", lambda e: self._set(hover=False, down=False))
-        self.bind("<ButtonPress-1>", lambda e: self._set(down=True))
-        self.bind("<ButtonRelease-1>", self._release)
-        self._redraw()
+class Clickable(QFrame):
+    """A card you can click anywhere on."""
+    clicked = Signal()
 
-    def _content_width(self):
-        w = measure(self._font, self._text) if self._text else 0
-        if self._icon:
-            w += measure(F["icon"], self._icon) + (S(8) if self._text else 0)
-        return w
+    def __init__(self):
+        super().__init__()
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
 
-    def _palette(self):
-        fill, hover, press, fg = self._custom
-        if self.variant == "primary":
-            base, text, outline = T.accent, T.accent_text, None
-        elif self.variant == "success":
-            base, text, outline = T.green, "#ffffff", None
-        elif self.variant == "danger":
-            base, text, outline = T.red, "#ffffff", None
-        elif self.variant == "ghost":
-            base, text, outline = self["bg"], T.muted, None
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter):
+            self.clicked.emit()
         else:
-            base, text, outline = T.raised, T.text, T.outline
-        base = fill or base
-        hov = hover or (T.raised_hover if self.variant in ("default", "ghost") else blend(base, "#ffffff", 0.09))
-        prs = press or blend(base, "#000000", 0.14)
-        return base, hov, prs, fg or text, outline
-
-    def style(self, text=None, fill=None, hover=None, press=None, fg=None, variant=None, icon=None):
-        if text is not None:
-            self._text = text
-        if icon is not None:
-            self._icon = icon
-        if variant is not None:
-            self.variant = variant
-            self._custom = (None, None, None, None)
-        if any(v is not None for v in (fill, hover, press, fg)):
-            self._custom = (fill, hover, press, fg)
-        self._redraw()
-
-    def set_enabled(self, enabled):
-        self.enabled = enabled
-        self.configure(cursor="hand2" if enabled else "arrow")
-        self._redraw()
-
-    def _set(self, hover=None, down=None):
-        if hover is not None:
-            self._hover = hover
-        if down is not None:
-            self._down = down
-        self._redraw()
-
-    def _release(self, e):
-        fire = self._down and 0 <= e.x <= self.winfo_width() and 0 <= e.y <= self.winfo_height()
-        self._set(down=False)
-        if fire and self.command and self.enabled:
-            self.command()
-
-    def _redraw(self):
-        self.delete("all")
-        w, h = self.size()
-        base, hov, prs, fg, outline = self._palette()
-        if not self.enabled:
-            color, fg, outline = T.raised, T.faint, T.outline
-        else:
-            color = prs if self._down else (hov if self._hover else base)
-            if outline and self._hover:
-                outline = T.outline_strong
-        if self.variant != "ghost" or self._hover:
-            aa.rrect(self, 0, 0, w, h, self._radius, color, outline)
-        cw = self._content_width()
-        x = (w - cw) / 2
-        if self._icon:
-            iw = measure(F["icon"], self._icon)
-            self.create_text(x + iw / 2, h / 2 + 1, text=self._icon, fill=fg, font=F["icon"])
-            x += iw + (S(8) if self._text else 0)
-        if self._text:
-            self.create_text(x, h / 2, text=self._text, fill=fg, font=self._font, anchor="w")
-
-
-def primary_button(parent, text, command, **kw):
-    return RoundedButton(parent, text, command, variant="primary", **kw)
-
-
-class ToggleSwitch(_Canvas):
-    def __init__(self, parent, value=False, command=None):
-        self.w, self.h = S(40), S(22)
-        super().__init__(parent, width=self.w, height=self.h, cursor="hand2")
-        self.value = bool(value)
-        self.command = command
-        self._pos = 1.0 if self.value else 0.0
-        self._anim = None
-        self._hover = False
-        self.bind("<ButtonRelease-1>", lambda e: self.toggle())
-        self.bind("<Enter>", lambda e: self._set_hover(True))
-        self.bind("<Leave>", lambda e: self._set_hover(False))
-        self._redraw()
-
-    def _set_hover(self, h):
-        self._hover = h
-        self._redraw()
-
-    def toggle(self):
-        self.set(not self.value)
-        if self.command:
-            self.command(self.value)
-
-    def set(self, value):
-        self.value = bool(value)
-        self._animate()
-
-    def _animate(self):
-        target = 1.0 if self.value else 0.0
-        if self._anim:
-            self.after_cancel(self._anim)
-            self._anim = None
-        step = 0.25 if target > self._pos else -0.25
-        self._pos = max(0.0, min(1.0, self._pos + step))
-        if abs(self._pos - target) < 1e-6:
-            self._pos = target
-        self._redraw()
-        if self._pos != target:
-            self._anim = self.after(14, self._animate)
-
-    def _redraw(self):
-        self.delete("all")
-        w, h, p = self.w, self.h, self._pos
-        off_fill = T.raised_hover if self._hover else T.track
-        on_fill = T.accent_hover if self._hover else T.accent
-        fill = blend(off_fill, on_fill, p)
-        off_line = T.outline_strong if not self._hover else T.tick_strong
-        on_line = blend(T.accent, "#000000", 0.18)
-        aa.rrect(self, 0, 0, w, h, h / 2, fill, blend(off_line, on_line, p))
-        m = S(4)
-        r = h / 2 - m
-        cx = m + r + (w - 2 * m - 2 * r) * p
-        knob = blend(T.knob_off, T.knob, p)
-        aa.circle(self, cx, h / 2, r, knob, None if T.dark else T.outline_strong, 1, bg=fill)
-
-
-class Segmented(_Canvas):
-    """A pill-shaped tab switcher."""
-
-    def __init__(self, parent, options, command, index=0):
-        super().__init__(parent, height=S(36), width=S(100), cursor="hand2")
-        self.options = options
-        self.command = command
-        self.index = index
-        self._hover = -1
-        self.bind("<Configure>", lambda e: self._redraw())
-        self.bind("<Motion>", lambda e: self._set_hover(self._seg_at(e.x)))
-        self.bind("<Leave>", lambda e: self._set_hover(-1))
-        self.bind("<ButtonRelease-1>", lambda e: self.select(self._seg_at(e.x)))
-
-    def _seg_at(self, x):
-        w = max(1, self.winfo_width())
-        return max(0, min(len(self.options) - 1, int(x / (w / len(self.options)))))
-
-    def _set_hover(self, i):
-        if i != self._hover:
-            self._hover = i
-            self._redraw()
-
-    def select(self, i, notify=True):
-        if i != self.index:
-            self.index = i
-            self._redraw()
-            if notify:
-                self.command(i)
-
-    def _redraw(self):
-        self.delete("all")
-        w, h = self.winfo_width(), self.winfo_height()
-        if w < 4:
-            return
-        aa.rrect(self, 0, 0, w, h, S(11), T.card, T.border)
-        seg = (w - 2 * S(4)) / len(self.options)
-        m = S(4)
-        for i, text in enumerate(self.options):
-            x1, x2 = m + i * seg, m + (i + 1) * seg
-            if i == self.index:
-                aa.rrect(self, x1, m, x2, h - m, S(8), T.raised_hover, T.outline, bg=T.card)
-            elif i == self._hover:
-                aa.rrect(self, x1, m, x2, h - m, S(8), blend(T.card, T.raised_hover, 0.5), bg=T.card)
-            fg = T.text if (i == self.index or i == self._hover) else T.muted
-            self.create_text((x1 + x2) / 2, h / 2, text=text, fill=fg, font=F["semi"])
-
-
-class StatusPill(_Canvas):
-    def __init__(self, parent):
-        super().__init__(parent, height=S(28), width=S(110))
-        self.state = None
-        self.set("stopped")
-
-    def set(self, state):
-        """state: 'listening' | 'stopped' | 'paused' (app filter mismatch)."""
-        self.state = state
-        self.delete("all")
-        text, color = {
-            "listening": ("Listening", T.ok),
-            "paused": ("Waiting for app", T.warn),
-        }.get(state, ("Stopped", T.faint))
-        font = F["small_semi"]
-        w = measure(font, text) + S(34)
-        h = int(self["height"])
-        self.configure(width=w)
-        fill = blend(T.bg, color, 0.13)
-        aa.rrect(self, 0, 0, w, h, h / 2, fill, blend(T.bg, color, 0.38))
-        cx, cy = S(14), h / 2
-        aa.circle(self, cx, cy, S(3.5), color, bg=fill)
-        self.create_text(cx + S(10), cy, text=text, anchor="w",
-                         fill=T.text if state != "stopped" else T.muted, font=font)
-
-
-class MarkerSlider(_Canvas):
-    """Slider with labelled, low-contrast markers it snaps to.
-
-    If `center` is given, that value sits exactly in the middle of the
-    track (each half scaled independently). `suffix` is appended to the
-    marker labels' tooltip-free readout by the owner, not drawn here."""
-
-    def __init__(self, parent, markers, vmin, vmax, value, center=None, default=None,
-                 command=None, on_release=None, snap=True, compact=False):
-        self.compact = compact
-        super().__init__(parent, height=S(42 if compact else 50), width=S(200), takefocus=1, cursor="hand2")
-        self.markers = tuple(markers)
-        self.vmin, self.vmax, self.center = vmin, vmax, center
-        self.default = default
-        self.value = int(value)
-        self.command = command
-        self.on_release = on_release
-        self.snap = snap
-        self._hover = self._drag = self._focus = False
-        self.pad = S(14)
-        self.track_y = S(13)
-        self.r = S(7)
-        self.bind("<Configure>", lambda e: self.redraw())
-        self.bind("<Enter>", lambda e: self._set_flag("_hover", True))
-        self.bind("<Leave>", lambda e: self._set_flag("_hover", False))
-        self.bind("<FocusIn>", lambda e: self._set_flag("_focus", True))
-        self.bind("<FocusOut>", lambda e: self._set_flag("_focus", False))
-        self.bind("<ButtonPress-1>", self._press)
-        self.bind("<B1-Motion>", self._motion)
-        self.bind("<ButtonRelease-1>", self._release)
-        self.bind("<Double-Button-1>", self._double)
-        self.bind("<Left>", lambda e: self._nudge(-1))
-        self.bind("<Right>", lambda e: self._nudge(1))
-        self.bind("<Control-Left>", lambda e: self.step_marker(-1))
-        self.bind("<Control-Right>", lambda e: self.step_marker(1))
-
-    def _x0(self):
-        return self.pad
-
-    def _x1(self):
-        return max(self.pad + 1, self.winfo_width() - self.pad)
-
-    def _frac(self, v):
-        if self.center is not None:
-            if v <= self.center:
-                return 0.5 * (v - self.vmin) / (self.center - self.vmin)
-            return 0.5 + 0.5 * (v - self.center) / (self.vmax - self.center)
-        return (v - self.vmin) / (self.vmax - self.vmin)
-
-    def _unfrac(self, f):
-        f = max(0.0, min(1.0, f))
-        if self.center is not None:
-            if f <= 0.5:
-                return self.vmin + (f / 0.5) * (self.center - self.vmin)
-            return self.center + ((f - 0.5) / 0.5) * (self.vmax - self.center)
-        return self.vmin + f * (self.vmax - self.vmin)
-
-    def v2x(self, v):
-        return self._x0() + self._frac(v) * (self._x1() - self._x0())
-
-    def _value_at(self, x, fine=False):
-        if self.snap and not fine:
-            for m in self.markers:
-                if abs(self.v2x(m) - x) <= S(8):
-                    return m
-        return int(round(self._unfrac((x - self._x0()) / (self._x1() - self._x0()))))
-
-    def set(self, v, notify=False):
-        v = max(self.vmin, min(self.vmax, int(v)))
-        if v == self.value:
-            return
-        self.value = v
-        self.redraw()
-        if notify and self.command:
-            self.command(v)
-
-    def _set_flag(self, name, val):
-        setattr(self, name, val)
-        self.redraw()
-
-    def _finish(self):
-        if self.on_release:
-            self.on_release(self.value)
-
-    @staticmethod
-    def _fine(e):
-        return bool(e.state & 0x0001)  # Shift held
-
-    def _press(self, e):
-        self.focus_set()
-        if e.y >= self.track_y + S(16):
-            m = min(self.markers, key=lambda m: abs(self.v2x(m) - e.x))
-            if abs(self.v2x(m) - e.x) <= S(18):
-                self.set(m, notify=True)
-                self._finish()
-                return
-        self._drag = True
-        if abs(e.x - self.v2x(self.value)) > self.r + S(3):
-            self.set(self._value_at(e.x, self._fine(e)), notify=True)
-        self.redraw()
-
-    def _motion(self, e):
-        if self._drag:
-            self.set(self._value_at(e.x, self._fine(e)), notify=True)
-
-    def _release(self, e):
-        if self._drag:
-            self._drag = False
-            self.redraw()
-            self._finish()
-
-    def _double(self, e):
-        if self.default is not None and abs(e.x - self.v2x(self.value)) <= self.r + S(4):
-            self.set(self.default, notify=True)
-            self._finish()
-
-    def _nudge(self, d):
-        self.set(self.value + d, notify=True)
-        self._finish()
-
-    def step_marker(self, d):
-        if d > 0:
-            nxt = [m for m in self.markers if m > self.value]
-            target = nxt[0] if nxt else self.vmax
-        else:
-            prv = [m for m in self.markers if m < self.value]
-            target = prv[-1] if prv else self.vmin
-        self.set(target, notify=True)
-        self._finish()
-
-    def wheel(self, e):
-        d = 1 if e.delta > 0 else -1
-        if self._fine(e):
-            self._nudge(d)
-        else:
-            self.step_marker(d)
-
-    def redraw(self):
-        self.delete("all")
-        if self.winfo_width() < 4:
-            return
-        y = self.track_y
-        x0, x1 = int(self._x0()), int(self._x1())
-        xv = self.v2x(self.value)
-        th = S(4)
-        bg = self["bg"]
-        aa.rrect(self, x0 - th / 2, y - th / 2, x1 + th / 2, y + th / 2, th / 2, T.track)
-        if xv > x0 + 1:
-            aa.rrect(self, x0 - th / 2, y - th / 2, xv, y + th / 2, th / 2, T.accent)
-        for m in self.markers:
-            x = int(round(self.v2x(m)))
-            active = m == self.value
-            strong = m == self.default
-            color = T.accent if active else (T.tick_strong if strong else T.tick)
-            tw = S(2) if (active or strong) else 1
-            self.create_rectangle(x - tw // 2, y + S(9), x - tw // 2 + tw, y + S(14), fill=color, outline="")
-            self.create_text(x, y + S(24), text=str(m),
-                             fill=T.text if active else (T.muted if strong else T.faint), font=F["tiny"])
-        r = self.r + (S(1.5) if (self._hover or self._drag) else 0)
-        if self._drag or self._focus:
-            aa.circle(self, xv, y, r + S(5), blend(bg, T.accent, 0.22))
-            halo = blend(bg, T.accent, 0.22)
-        else:
-            halo = bg
-        aa.circle(self, xv, y, r, T.knob, T.accent, S(2.5), bg=halo)
-
-
-class Chip(_Canvas):
-    """A rounded tag. style: "normal" | "add" | "listening".
-    `active` lights it up (live key feedback); `marked` adds a dot."""
-
-    def __init__(self, parent, text, on_remove=None, on_click=None, on_menu=None,
-                 style="normal", marked=False, font=None, icon=None):
-        self._font = font or F["small"]
-        self._text = text
-        self._icon = icon
-        self.h = S(30)
-        self._x_w = S(22) if on_remove else 0
-        self._dot_w = S(10) if marked else 0
-        self._icon_w = (measure(F["icon_small"], icon) + S(6)) if icon else 0
-        w = measure(self._font, text) + S(24) + self._x_w + self._dot_w + self._icon_w
-        super().__init__(parent, width=w, height=self.h, cursor="hand2")
-        self.w = w
-        self.on_remove, self.on_click, self.on_menu = on_remove, on_click, on_menu
-        self.chip_style = style
-        self.marked = marked
-        self._hover = self._hover_x = False
-        self.active = 0.0
-        self._fade_job = None
-        self.pulse = 0.0
-        self.bind("<Motion>", self._motion)
-        self.bind("<Leave>", lambda e: self._set(False, False))
-        self.bind("<ButtonRelease-1>", self._release)
-        if on_menu:
-            self.bind("<ButtonRelease-3>", lambda e: on_menu(self))
-        self.redraw()
-
-    def _in_x(self, x):
-        return self.on_remove is not None and x >= self.w - self._x_w - S(4)
-
-    def _motion(self, e):
-        self._set(True, self._in_x(e.x))
-
-    def _set(self, hover, hover_x):
-        if (hover, hover_x) != (self._hover, self._hover_x):
-            self._hover, self._hover_x = hover, hover_x
-            self.redraw()
-
-    def _release(self, e):
-        if not (0 <= e.x <= self.w and 0 <= e.y <= self.h):
-            return
-        if self._in_x(e.x):
-            self.on_remove()
-        elif self.on_click:
-            self.on_click()
-        elif self.on_menu:
-            self.on_menu(self)
-
-    def set_active(self, pressed):
-        if self._fade_job:
-            self.after_cancel(self._fade_job)
-            self._fade_job = None
-        if pressed:
-            self.active = 1.0
-            self.redraw()
-        else:
-            self._fade()
-
-    def _fade(self):
-        self.active = max(0.0, self.active - 0.2)
-        self.redraw()
-        if self.active > 0:
-            self._fade_job = self.after(25, self._fade)
-
-    def redraw(self):
-        self.delete("all")
-        w, h = self.w, self.h
-        if self.chip_style == "add":
-            fill = blend(T.card, T.accent, 0.12 if self._hover else 0.06)
-            outline = T.accent if self._hover else T.accent_dim
-            fg = T.accent if not T.dark else T.accent_hover
-        elif self.chip_style == "listening":
-            fill = blend(T.card, T.accent, 0.16 + 0.12 * self.pulse)
-            outline = blend(T.accent_dim, T.accent, self.pulse)
-            fg = T.text
-        else:
-            base = T.raised_hover if self._hover else T.raised
-            fill = blend(base, T.accent, 0.88 * self.active)
-            outline = blend(T.outline_strong if self._hover else T.outline, T.accent, self.active)
-            fg = blend(T.text, T.accent_text, self.active)
-        aa.rrect(self, 0, 0, w, h, S(8), fill, outline)
-        x = S(12)
-        if self._icon:
-            iw = self._icon_w - S(6)
-            self.create_text(x + iw / 2, h / 2 + 1, text=self._icon, fill=fg, font=F["icon_small"])
-            x += self._icon_w
-        tw = measure(self._font, self._text)
-        self.create_text(x, h / 2, text=self._text, fill=fg, font=self._font, anchor="w")
-        x += tw
-        if self.marked:
-            aa.circle(self, x + S(7), h / 2, S(2.5), T.accent if self.active < 0.5 else fg, bg=fill)
-        if self.on_remove:
-            xc = T.red_hover if self._hover_x else (T.muted if self._hover else T.faint)
-            if self.active > 0.5:
-                xc = fg
-            self.create_text(w - S(14), h / 2 + 1, text=I.close, fill=xc, font=F["icon_small"])
-
-
-class ChipFlow(tk.Frame):
-    """Lays out child widgets left-to-right, wrapping onto new rows."""
-
-    def __init__(self, parent, gap=6):
-        super().__init__(parent, bg=parent["bg"], height=S(30))
-        self.gap = S(gap)
-        self._last_width = 0
-        self.bind("<Configure>", self._on_configure)
-
-    def clear(self):
-        for child in self.winfo_children():
-            child.destroy()
-
-    def _on_configure(self, e):
-        if e.width != self._last_width:
-            self._last_width = e.width
-            self.relayout()
-
-    def relayout(self):
-        avail = self.winfo_width()
-        if avail <= 1:
-            avail = S(330)
-        x = y = row_h = 0
-        for child in self.winfo_children():
-            w, h = child.winfo_reqwidth(), child.winfo_reqheight()
-            if x > 0 and x + w > avail:
-                x = 0
-                y += row_h + self.gap
-                row_h = 0
-            child.place(x=x, y=y)
-            x += w + self.gap
-            row_h = max(row_h, h)
-        height = max(1, y + row_h)
-        if int(self["height"]) != height:
-            self.configure(height=height)
-
-
-class Sparkline(_Canvas):
-    """Tiny filled line chart of recent CPS."""
-
-    def __init__(self, parent, points=60, height=36):
-        super().__init__(parent, height=S(height), width=S(100))
-        self.data = collections.deque([0] * points, maxlen=points)
-        self.bind("<Configure>", lambda e: self.redraw())
-
-    def push(self, value):
-        self.data.append(value)
-        self.redraw()
-
-    def clear(self):
-        for i in range(len(self.data)):
-            self.data[i] = 0
-        self.redraw()
-
-    def redraw(self):
-        self.delete("all")
-        w, h = self.winfo_width(), self.winfo_height()
-        if w < 4:
-            return
-        top = max(10, max(self.data))
-        n = len(self.data)
-        label_band = S(12)
-        pad = S(2)
-        pts = []
-        for i, v in enumerate(self.data):
-            x = i * (w - 1) / (n - 1)
-            y = h - pad - (h - label_band - pad) * (v / top)
-            pts.extend((x, y))
-        self.create_rectangle(0, h - 1, w, h, fill=T.border, outline="")
-        if max(self.data) > 0:
-            self.create_polygon([0, h] + pts + [w, h], fill=blend(self["bg"], T.accent, 0.16), outline="")
-            self.create_line(pts, fill=T.accent, width=S(1.6), smooth=True)
-        self.create_text(w - S(2), S(1), text=f"peak {max(self.data)}" if max(self.data) else "last 30 s",
-                         anchor="ne", fill=T.faint, font=F["tiny"])
-
-
-class Swatches(_Canvas):
-    """Row of accent color circles."""
-
-    def __init__(self, parent, value, command):
-        self.size = S(22)
-        self.gap = S(10)
-        n = len(ACCENTS)
-        super().__init__(parent, height=self.size + S(8), width=n * (self.size + self.gap) + S(4), cursor="hand2")
-        self.value = value
-        self.command = command
-        self.bind("<ButtonRelease-1>", self._click)
-        self.redraw()
-
-    def _click(self, e):
-        i = int((e.x - S(4)) // (self.size + self.gap))
-        names = list(ACCENTS)
-        if 0 <= i < len(names):
-            self.value = names[i]
-            self.redraw()
-            self.command(self.value)
-
-    def redraw(self):
-        self.delete("all")
-        r = self.size / 2
-        for i, (name, color) in enumerate(ACCENTS.items()):
-            cx = S(4) + i * (self.size + self.gap) + r
-            cy = S(4) + r
-            if name == self.value:
-                aa.circle(self, cx, cy, r + S(3), self["bg"], color, S(2))
-                aa.circle(self, cx, cy, r - S(1), color)
-            else:
-                aa.circle(self, cx, cy, r - S(1), color)
-
-
-class Radio(_Canvas):
-    def __init__(self, parent, selected):
-        super().__init__(parent, width=S(18), height=S(18))
-        c = S(9)
-        if selected:
-            aa.circle(self, c, c, S(8), self["bg"], T.accent, S(2))
-            aa.circle(self, c, c, S(3.5), T.accent)
-        else:
-            aa.circle(self, c, c, S(8), self["bg"], T.tick_strong, S(1.5))
-
-
-# ============================================================
-# Popups
-# ============================================================
-
-class Tooltip:
-    def __init__(self, widget, text):
-        self.widget = widget
-        self.text = text
-        self._job = None
-        self._tip = None
-        widget.bind("<Enter>", self._schedule, add="+")
-        widget.bind("<Leave>", self._hide, add="+")
-        widget.bind("<ButtonPress>", self._hide, add="+")
-
-    def _schedule(self, _=None):
-        self._cancel()
-        self._job = self.widget.after(500, self._show)
-
-    def _cancel(self):
-        if self._job:
-            try:
-                self.widget.after_cancel(self._job)
-            except tk.TclError:
-                pass
-            self._job = None
-
-    def _show(self):
-        text = self.text() if callable(self.text) else self.text
-        if self._tip or not text or not self.widget.winfo_exists():
-            return
-        x = self.widget.winfo_pointerx() + S(12)
-        y = self.widget.winfo_pointery() + S(16)
-        tip = tk.Toplevel(self.widget)
-        tip.withdraw()
-        tip.wm_overrideredirect(True)
-        tip.attributes("-topmost", True)
-        tip.configure(bg=T.raised)
-        tk.Label(tip, text=text, bg=T.raised, fg=T.text, font=F["small"],
-                 padx=S(10), pady=S(6), justify="left").pack()
-        tip.wm_geometry(f"+{x}+{y}")
-        tip.deiconify()
-        round_window(tip)
-        self._tip = tip
-
-    def _hide(self, _=None):
-        self._cancel()
-        if self._tip:
-            self._tip.destroy()
-            self._tip = None
-
-
-class PopupMenu:
-    """A themed dropdown/context menu.
-
-    items: dicts with keys
-        label, command, checked (bool), enabled (bool), detail (str),
-        header (True -> section title), separator (True), color (swatch)
-    """
-    _current = None
-
-    def __init__(self, root, items, x, y, min_width=None, above_y=None):
-        if PopupMenu._current is not None:
-            PopupMenu._current.close()
-        PopupMenu._current = self
-        self.root = root
-        self.top = top = tk.Toplevel(root)
-        top.withdraw()
-        top.wm_overrideredirect(True)
-        top.attributes("-topmost", True)
-        top.configure(bg=T.card)
-        body = tk.Frame(top, bg=T.card, padx=S(4), pady=S(4))
-        body.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(body, bg=T.card, highlightthickness=0, bd=0)
-        self.rows = tk.Frame(self.canvas, bg=T.card)
-        self.canvas.create_window(0, 0, window=self.rows, anchor="nw")
-        self.canvas.pack(fill="both", expand=True)
-        for item in items:
-            self._add(item)
-        top.update_idletasks()
-        req_w = max(self.rows.winfo_reqwidth(), (min_width or 0) - S(8))
-        req_h = self.rows.winfo_reqheight()
-        view_h = min(req_h, S(400))
-        self.canvas.configure(width=req_w, height=view_h, scrollregion=(0, 0, req_w, req_h))
-        for row in self.rows.winfo_children():
-            row.configure(width=req_w)
-        top.update_idletasks()
-        w, h = top.winfo_reqwidth(), top.winfo_reqheight()
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        if y + h > sh - S(40) and above_y is not None:
-            y = above_y - h
-        x = min(max(0, x), sw - w - S(4)) if sw > w else x
-        top.geometry(f"+{int(x)}+{int(max(0, y))}")
-        top.deiconify()
-        round_window(top)
-        top.lift()
-        top.focus_force()
-        top.grab_set()
-        top.bind("<ButtonPress>", self._outside_click)
-        top.bind("<Escape>", lambda e: self.close())
-        top.bind("<MouseWheel>", lambda e: self.canvas.yview_scroll(int(-e.delta / 120 * 2), "units"))
-        top.bind("<FocusOut>", lambda e: top.after(50, self._check_focus))
-
-    def _check_focus(self):
-        try:
-            if self.top.winfo_exists() and self.top.focus_get() is None:
-                self.close()
-        except (tk.TclError, KeyError):
-            self.close()
-
-    def _outside_click(self, e):
-        x, y = e.x_root, e.y_root
-        t = self.top
-        if not (t.winfo_rootx() <= x < t.winfo_rootx() + t.winfo_width()
-                and t.winfo_rooty() <= y < t.winfo_rooty() + t.winfo_height()):
-            self.close()
-
-    def _add(self, item):
-        if item.get("separator"):
-            tk.Frame(self.rows, height=1, bg=T.border).pack(fill="x", pady=S(4), padx=S(6))
-            return
-        if item.get("header"):
-            tk.Label(self.rows, text=item["label"].upper(), bg=T.card, fg=T.faint, font=F["tiny"],
-                     anchor="w", padx=S(10), pady=S(2)).pack(fill="x", pady=(S(4), 0))
-            return
-        enabled = item.get("enabled", True)
-        row = tk.Frame(self.rows, bg=T.card, cursor="hand2" if enabled else "arrow", height=S(30))
-        row.pack(fill="x")
-        row.pack_propagate(False)
-        check = tk.Label(row, text=I.check if item.get("checked") else "", width=2, bg=T.card,
-                         fg=T.accent, font=F["icon_small"])
-        check.pack(side="left", padx=(S(6), S(2)))
-        widgets = [row, check]
-        if item.get("color"):
-            sw = _Canvas(row, width=S(12), height=S(12), bg=T.card)
-            aa.circle(sw, S(6), S(6), S(5), item["color"])
-            sw.pack(side="left", padx=(0, S(6)))
-            widgets.append(sw)
-        text = tk.Label(row, text=item["label"], bg=T.card, fg=T.text if enabled else T.faint,
-                        font=F["small"], anchor="w")
-        text.pack(side="left", padx=(0, S(18)))
-        widgets.append(text)
-        if item.get("detail"):
-            det = tk.Label(row, text=item["detail"], bg=T.card, fg=T.faint, font=F["tiny"])
-            det.pack(side="right", padx=(S(12), S(10)))
-            widgets.append(det)
-        row.update_idletasks()
-        row.configure(width=sum(wd.winfo_reqwidth() for wd in widgets[1:]) + S(44))
-        if not enabled:
-            return
-
-        def hover(on):
-            color = T.raised_hover if on else T.card
-            for wd in widgets:
-                wd.configure(bg=color)
-
-        def run(_=None):
-            self.close()
-            cmd = item.get("command")
-            if cmd:
-                self.root.after(1, cmd)
-
-        for wd in widgets:
-            wd.bind("<Enter>", lambda e: hover(True))
-            wd.bind("<Leave>", lambda e: hover(False))
-            wd.bind("<ButtonRelease-1>", run)
-
-    def close(self):
-        if PopupMenu._current is self:
-            PopupMenu._current = None
-        try:
-            self.top.grab_release()
-            self.top.destroy()
-        except tk.TclError:
-            pass
-
-
-def popup_at_widget(widget, items, align="left", width=None):
-    x = widget.winfo_rootx()
-    if align == "right":
-        x = widget.winfo_rootx() + widget.winfo_width() - (width or S(200))
-    y = widget.winfo_rooty() + widget.winfo_height() + S(4)
-    return PopupMenu(widget.winfo_toplevel(), items, x, y, min_width=width, above_y=widget.winfo_rooty() - S(4))
-
-
-class Dropdown(_Canvas):
-    """Select-one control: options are (value, label[, detail])."""
-
-    def __init__(self, parent, options, value, command, height=34):
-        super().__init__(parent, height=S(height), width=S(160), cursor="hand2")
-        self.options = list(options)
-        self.value = value
-        self.command = command
-        self._hover = False
-        self.placeholder = ""
-        self.bind("<Configure>", lambda e: self.redraw())
-        self.bind("<Enter>", lambda e: self._set_hover(True))
-        self.bind("<Leave>", lambda e: self._set_hover(False))
-        self.bind("<ButtonRelease-1>", lambda e: self.open())
-
-    def _set_hover(self, h):
-        self._hover = h
-        self.redraw()
-
-    def set(self, value, options=None):
-        if options is not None:
-            self.options = list(options)
-        self.value = value
-        self.redraw()
-
-    def current_label(self):
-        for opt in self.options:
-            if opt[0] == self.value:
-                return opt[1]
-        return self.placeholder or (str(self.value) if self.value is not None else "")
-
-    def open(self):
-        items = []
-        for opt in self.options:
-            items.append({"label": opt[1], "checked": opt[0] == self.value,
-                          "detail": opt[2] if len(opt) > 2 else None,
-                          "command": (lambda v=opt[0]: self._pick(v))})
-        popup_at_widget(self, items, width=self.winfo_width())
-
-    def _pick(self, value):
-        self.value = value
-        self.redraw()
-        self.command(value)
-
-    def redraw(self):
-        self.delete("all")
-        w, h = self.winfo_width(), self.winfo_height()
-        if w < 4:
-            return
-        fill = T.raised_hover if self._hover else T.raised
-        aa.rrect(self, 0, 0, w, h, S(8), fill, T.outline_strong if self._hover else T.outline)
-        text = ellipsize(F["small"], self.current_label(), w - S(40))
-        self.create_text(S(12), h / 2, text=text, anchor="w", fill=T.text, font=F["small"])
-        self.create_text(w - S(16), h / 2 + 1, text=I.chevron, font=F["icon_small"],
-                         fill=T.text if self._hover else T.muted)
-
-
-# ============================================================
-# Dialogs
-# ============================================================
-
-class Dialog(tk.Toplevel):
-    """Modal themed dialog base, centered over its parent."""
-
-    def __init__(self, parent, title, width=360):
-        super().__init__(parent)
-        self.withdraw()
-        self.title(title)
-        self.configure(bg=T.bg)
-        self.resizable(False, False)
-        self.transient(parent.winfo_toplevel())
-        self.body = tk.Frame(self, bg=T.bg, padx=S(18), pady=S(16))
-        self.body.pack(fill="both", expand=True)
-        self._width = S(width)
-        self.bind("<Escape>", lambda e: self.cancel())
-        self.protocol("WM_DELETE_WINDOW", self.cancel)
-
-    def present(self):
-        from ..winutil import style_title_bar
-        self.update_idletasks()
-        parent = self.master.winfo_toplevel()
-        w = max(self._width, self.winfo_reqwidth())
-        h = self.winfo_reqheight()
-        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
-        y = parent.winfo_rooty() + max(S(40), (parent.winfo_height() - h) // 3)
-        self.geometry(f"{w}x{h}+{max(0, x)}+{max(0, y)}")
-        self.deiconify()
-        style_title_bar(self, T.dark, T.bg, T.text)
-        self.grab_set()
-        self.focus_force()
-
-    def buttons(self, ok_text, on_ok, danger=False, cancel_text="Cancel"):
-        row = tk.Frame(self.body, bg=T.bg)
-        row.pack(fill="x", pady=(S(16), 0))
-        ok = RoundedButton(row, ok_text, on_ok, height=34, variant="danger" if danger else "primary")
-        ok.pack(side="right")
-        if cancel_text:
-            RoundedButton(row, cancel_text, self.cancel, height=34).pack(side="right", padx=(0, S(8)))
-        self.bind("<Return>", lambda e: on_ok())
-        return ok
-
-    def cancel(self):
-        self.grab_release()
-        self.destroy()
-
-
-def entry(parent, var, font="body"):
-    frame = tk.Frame(parent, bg=T.outline_strong, padx=1, pady=1)
-    e = tk.Entry(frame, textvariable=var, font=F[font], bg=T.raised, fg=T.text, insertbackground=T.text,
-                 relief="flat", bd=S(6), selectbackground=T.accent, selectforeground=T.accent_text)
-    e.pack(fill="x")
-    e.bind("<FocusIn>", lambda ev: frame.configure(bg=T.accent))
-    e.bind("<FocusOut>", lambda ev: frame.configure(bg=T.outline_strong))
-    return frame, e
-
-
-class PromptDialog(Dialog):
-    def __init__(self, parent, title, message, initial="", validate=None, on_ok=None, ok_text="Save"):
-        super().__init__(parent, title)
-        self.validate = validate
-        self.on_ok = on_ok
-        label(self.body, message, font="small", fg=T.muted, justify="left",
-              wraplength=S(320)).pack(anchor="w")
-        self.var = tk.StringVar(value=initial)
-        frame, self.entry = entry(self.body, self.var)
-        frame.pack(fill="x", pady=(S(8), 0))
-        self.error = label(self.body, "", font="tiny", fg=T.red_hover)
-        self.error.pack(anchor="w", pady=(S(4), 0))
-        self.buttons(ok_text, self._ok)
-        self.present()
-        self.entry.focus_set()
-        self.entry.select_range(0, "end")
-
-    def _ok(self):
-        value = self.var.get().strip()
-        problem = self.validate(value) if self.validate else None
-        if problem:
-            self.error.config(text=problem)
-            return
-        self.cancel()
-        if self.on_ok:
-            self.on_ok(value)
-
-
-class ConfirmDialog(Dialog):
-    def __init__(self, parent, title, message, ok_text="Delete", on_ok=None, danger=True):
-        super().__init__(parent, title)
-        self.on_ok = on_ok
-        label(self.body, message, font="body", justify="left", wraplength=S(320)).pack(anchor="w")
-        self.buttons(ok_text, self._ok, danger=danger)
-        self.present()
-
-    def _ok(self):
-        self.cancel()
-        if self.on_ok:
-            self.on_ok()
-
-
-class ErrorDialog(Dialog):
-    """Short explanation up top, then a clearly marked 'How to fix'."""
-
-    def __init__(self, parent, title, summary, fix=None, link_text=None, link_cmd=None):
-        super().__init__(parent, title, width=400)
-        label(self.body, summary, font="body", justify="left", wraplength=S(360)).pack(anchor="w")
-        if fix:
-            box = tk.Frame(self.body, bg=T.card, highlightthickness=1, highlightbackground=T.border)
-            box.pack(fill="x", pady=(S(12), 0))
-            label(box, "HOW TO FIX", font="tiny", fg=T.faint).pack(anchor="w", padx=S(12), pady=(S(8), 0))
-            label(box, fix, font="small", justify="left", wraplength=S(340)).pack(anchor="w", padx=S(12),
-                                                                                   pady=(S(2), S(10)))
-        if link_text and link_cmd:
-            link(self.body, link_text, link_cmd, font="small", fg=T.accent).pack(anchor="w", pady=(S(10), 0))
-        self.buttons("OK", self.cancel, cancel_text=None)
-        self.present()
-
-
-class MessageDialog(Dialog):
-    def __init__(self, parent, title, message, detail=None, link_text=None, link_cmd=None):
-        super().__init__(parent, title, width=380)
-        label(self.body, message, font="body", justify="left", wraplength=S(340)).pack(anchor="w")
-        if detail:
-            label(self.body, detail, font="tiny", fg=T.muted, justify="left",
-                  wraplength=S(340)).pack(anchor="w", pady=(S(8), 0))
-        if link_text and link_cmd:
-            link(self.body, link_text, link_cmd, font="small", fg=T.accent).pack(anchor="w", pady=(S(8), 0))
-        self.buttons("OK", self.cancel, cancel_text=None)
-        self.present()
+            super().keyPressEvent(e)
+
+    def event(self, e):
+        if e.type() in (QEvent.Enter, QEvent.Leave, QEvent.FocusIn, QEvent.FocusOut):
+            self.update()
+        return super().event(e)

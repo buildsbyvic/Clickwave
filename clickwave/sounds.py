@@ -8,7 +8,8 @@ A pack is a folder of audio clips. Each file's name says what it is:
 (Names containing "release"/"_up" are releases; "soft"/"hard"/"micro"
 anywhere in the name picks the tier, so GD clickpack names work too.)
 
-The bundled clips form the read-only "Default" pack; user packs live in
+The bundled clips form the read-only built-in packs ("Default" is the
+original click, shown as "Classic"); user packs live in
 %APPDATA%\\Clickwave\\packs\\<name>.
 """
 
@@ -21,12 +22,26 @@ import shutil
 import tempfile
 import zipfile
 
+from . import tuner
 from .common import APP_VERSION, BUNDLED_SOUNDS_DIR, LEGACY_SOUNDS_DIR, PACKS_DIR, log
 from .decode import (
-    AUDIO_EXTENSIONS, DecodeError, decode_any, fade, resample, to_format, write_wav,
+    AUDIO_EXTENSIONS, DecodeError, decode_any, fade, gain, resample, to_format, write_wav,
 )
 
-DEFAULT_PACK = "Default"
+DEFAULT_PACK = "Default"       # internal name of the original click (kept so old settings still work)
+STARTER_PACK = "Butter"        # what a fresh install uses
+BUILTIN = {                    # built-in packs: name -> what it sounds like
+    "Butter": "Thocky and creamy",
+    "Thock": "Deep and full",
+    "Marble": "Creamy pop",
+    "Velvet": "Soft and rounded",
+    "Silk": "Light and quick",
+    "Pebble": "Bright pop",
+    "Cedar": "Woody, two-stage",
+    "Satin": "Tiny mouse click",
+    "Cloud": "Barely there",
+    DEFAULT_PACK: "The original click",
+}
 PITCH_FACTORS = (0.96, 0.98, 1.0, 1.02, 1.04)
 HUMANIZE_GAINS = (0.84, 1.0, 1.14)
 TIERS = ("normal", "soft", "hard", "micro")
@@ -85,6 +100,17 @@ class Pack:
     def __init__(self, name, path, builtin=False):
         self.name, self.path, self.builtin = name, path, builtin
 
+    @property
+    def title(self):
+        return "Classic" if self.name == DEFAULT_PACK else self.name
+
+    @property
+    def blurb(self):
+        if self.builtin:
+            return BUILTIN.get(self.name, "")
+        n_press, n_release, _ = self.summary()
+        return f"{n_press} press, {n_release} release"
+
     def files(self):
         """{(kind, tier): [paths]}, naturally sorted."""
         out = {}
@@ -106,15 +132,25 @@ class Pack:
 
 
 def list_packs():
-    packs = [Pack(DEFAULT_PACK, BUNDLED_SOUNDS_DIR, builtin=True)]
+    mine = []
     try:
         for name in sorted(os.listdir(PACKS_DIR), key=_natural_key):
             path = os.path.join(PACKS_DIR, name)
             if os.path.isdir(path) and name != DEFAULT_PACK:
-                packs.append(Pack(name, path))
+                mine.append(Pack(name, path))
     except OSError:
         pass
-    return packs
+    taken = {p.name.lower() for p in mine}      # someone's own pack called "Silk" beats the built-in one
+    built = []
+    for name in BUILTIN:
+        path = BUNDLED_SOUNDS_DIR if name == DEFAULT_PACK else os.path.join(BUNDLED_SOUNDS_DIR, "packs", name)
+        if name.lower() not in taken and os.path.isdir(path):
+            built.append(Pack(name, path, builtin=True))
+    return built + mine
+
+
+def pack_title(name):
+    return "Classic" if name == DEFAULT_PACK else name
 
 
 def get_pack(name):
@@ -194,12 +230,43 @@ def add_clips(pack_name, paths):
 
 def duplicate_pack(name):
     src = get_pack(name)
-    new = unique_pack_name(f"{name} copy")
+    new = unique_pack_name(f"{pack_title(name)} copy")
     dst = new_pack_dir(new)
     for paths in src.files().values():
         for path in paths:
-            shutil.copy2(path, dst)
+            shutil.copyfile(path, os.path.join(dst, os.path.basename(path)))
     return new
+
+
+def bake_pack(source, new_name, tune):
+    """Save a tuned copy of a pack as a normal pack of your own."""
+    dst = new_pack_dir(new_name)
+    counters = {}
+    for key, paths in get_pack(source).files().items():
+        for path in _spread(paths, MAX_IMPORT):
+            try:
+                s, n, r = decode_any(path, max_seconds=MAX_CLIP_SECONDS + 0.5)
+            except (DecodeError, OSError, EOFError, ValueError):
+                continue
+            s, n, r = _limit_length(s, n, r)
+            counters[key] = counters.get(key, 0) + 1
+            write_wav(os.path.join(dst, clip_name(*key, counters[key])), tuner.apply_tune(s, n, r, tune), n, r)
+    if not counters:
+        shutil.rmtree(dst, ignore_errors=True)
+        raise DecodeError("no usable sounds in this pack")
+    return new_name
+
+
+def pack_level(name):
+    """The gain matching loudness applies to a pack (used once, to carry old volume settings over)."""
+    pack = get_pack(name) or get_pack(DEFAULT_PACK)
+    clips = []
+    for path in _spread(pack.files().get(("press", "normal"), []), 8):
+        try:
+            clips.append(_limit_length(*decode_any(path, max_seconds=MAX_CLIP_SECONDS)))
+        except (DecodeError, OSError, EOFError, ValueError):
+            pass
+    return tuner.pack_gain(clips)
 
 
 def migrate_legacy_sounds():
@@ -247,9 +314,11 @@ class SoundBank:
         self.auto_soft = False
         self.errors = []
         self.pitch = None
+        self.tune = None
+        self.envelopes = {}    # (kind, tier) -> [outline of each clip], for the live waveform
         self._converted = {}
 
-    def load(self, pitch_variation):
+    def load(self, pitch_variation, tune=None):
         errors = []
         decoded = {}
         for key, paths in self.pack.files().items():
@@ -261,7 +330,11 @@ class SoundBank:
                 except (DecodeError, OSError, EOFError, ValueError) as e:
                     errors.append(f"{os.path.basename(path)}: {e}")
             if clips:
-                decoded[key] = clips
+                decoded[key] = [(tuner.apply_tune(s, n, r, tune), n, r) for s, n, r in clips]
+        # Every pack plays at the same loudness; press/release balance inside a pack is kept.
+        g = tuner.pack_gain(decoded.get(("press", "normal")) or next(iter(decoded.values()), []))
+        if abs(g - 1.0) > 0.01:
+            decoded = {k: [(gain(s, g), n, r) for s, n, r in v] for k, v in decoded.items()}
         # Packs without soft clicks get generated ones for spam dynamics.
         self.auto_soft = False
         for kind in ("press", "release"):
@@ -271,7 +344,7 @@ class SoundBank:
         factors = PITCH_FACTORS if pitch_variation else (1.0,)
         clips_out = {}
         for key, clips in decoded.items():
-            f = factors
+            f = factors if len(clips) < 6 or len(factors) == 1 else (0.97, 1.0, 1.03)
             while len(clips) * len(f) > MAX_VARIANTS and len(f) > 1:
                 f = (0.97, 1.0, 1.03) if len(f) > 3 else (1.0,)
             clips_out[key] = [(resample(s, n, fac), n, r) for s, n, r in clips for fac in f]
@@ -279,6 +352,8 @@ class SoundBank:
         self.file_counts = {k: len(v) for k, v in decoded.items()}
         self.errors = errors
         self.pitch = pitch_variation
+        self.tune = tuner.tune_key(tune)
+        self.envelopes = {k: [tuner.envelope(s, n) for s, n, _ in v] for k, v in clips_out.items()}
         self._converted = {}
         if errors:
             log.warning("Pack %r: %s", self.pack.name, "; ".join(errors))
@@ -640,7 +715,7 @@ def import_zip(path):
 def export_pack(name, zip_path):
     pack = get_pack(name)
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(PACK_META, json.dumps({"name": name, "app": "Clickwave", "version": APP_VERSION}))
+        zf.writestr(PACK_META, json.dumps({"name": pack_title(name), "app": "Clickwave", "version": APP_VERSION}))
         for paths in pack.files().values():
             for p in paths:
                 zf.write(p, os.path.basename(p))
