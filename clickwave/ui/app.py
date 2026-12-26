@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QLabel, QMainWindow, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
-from .. import sounds, updates, winutil
+from .. import obs, sounds, updates, winutil
 from ..audio import AudioManager
 from ..common import (
     APP_NAME, APP_VERSION, APPDATA_DIR, ICON_PATH, ISSUES_URL, LOG_PATH, LOGO_PATH, PACKS_DIR, log,
@@ -33,7 +33,8 @@ from ..tuner import key_tones
 from .theme import T, apply_theme, init_fonts, style_sheet
 from .toast import Toast
 from .widgets import (
-    NavButton, Select, ask_name, button, confirm, drop_menu, menu, paint_title_bar, recolor, set_kind, show_message, text,
+    NavButton, Select, ask_name, button, confirm, drop_menu, menu, paint_title_bar, recolor, set_kind, show_message,
+    side_margin, text,
 )
 
 CPS_TEST_SECONDS = 10
@@ -920,6 +921,14 @@ class App(QObject):
         key = a.find_cable() if s["stream_device"] == "auto" else a.find(s["stream_device"])
         return a.name_of(key) if key else None
 
+    def must_stay_visible(self):
+        """OBS can't capture the sound of a window that is hidden in the tray, so then it stays on the taskbar."""
+        return self.settings["stream_mode"] == "app" and obs.app_captured()
+
+    def sync_test(self):
+        from .sync import SyncDialog
+        SyncDialog(self).present()
+
     def dock_soon(self):
         if self.dock.running:
             self.later("dock", 30, self.dock.refresh)
@@ -1253,7 +1262,7 @@ class Window(QMainWindow):
         main = QVBoxLayout()
         main.setContentsMargins(0, 0, 0, 0)
         main.setSpacing(0)
-        head = QHBoxLayout()
+        head = self.head = QHBoxLayout()
         head.setContentsMargins(20, 14, 20, 10)
         head.setSpacing(8)
         self.title = text("", "title")
@@ -1282,6 +1291,7 @@ class Window(QMainWindow):
         main.addWidget(self.stack, 1)
         line.addLayout(main, 1)
         self.setCentralWidget(root)
+        self.fit_head()
         if old is not None:
             old.deleteLater()
         self.refresh_profiles()
@@ -1359,6 +1369,14 @@ class Window(QMainWindow):
                 x, y, w, h = geom
         self.setGeometry(x, y, max(780, w), max(560, h))
 
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.fit_head()
+
+    def fit_head(self):
+        side = side_margin(self.stack.width())
+        self.head.setContentsMargins(side, 14, side, 10)
+
     def apply_on_top(self):
         on = self.app.settings["always_on_top"]
         if bool(self.windowFlags() & Qt.WindowStaysOnTopHint) != on:
@@ -1381,7 +1399,7 @@ class Window(QMainWindow):
     def changeEvent(self, e):
         super().changeEvent(e)
         if e.type() == QEvent.WindowStateChange and self.isMinimized() and not self.app.quitting:
-            if self.app.settings["minimize_to_tray"] and self.app.tray:
+            if self.app.settings["minimize_to_tray"] and self.app.tray and not self.app.must_stay_visible():
                 QTimer.singleShot(0, self.hide)
 
     def closeEvent(self, e):
@@ -1389,7 +1407,10 @@ class Window(QMainWindow):
             e.accept()
         elif self.app.settings["close_to_tray"] and self.app.tray:
             e.ignore()
-            self.hide()
+            if self.app.must_stay_visible():
+                self.showMinimized()
+            else:
+                self.hide()
         else:
             e.ignore()
             QTimer.singleShot(0, self.app.quit)
@@ -1434,6 +1455,9 @@ def selftest():
 
 
 def main():
+    if "--read-clip" in sys.argv:            # the sync test's helper process, see synctest.py
+        from ..synctest import read_clip
+        os._exit(read_clip(*sys.argv[sys.argv.index("--read-clip") + 1:][:2]))
     setup_logging()
     if sys.platform != "win32":
         print("Clickwave only runs on Windows.")
@@ -1473,7 +1497,7 @@ def main():
     if app.first_run or not app.settings["start_minimized"]:
         win.show()
         app.set_global("seen_version", APP_VERSION)
-    elif not app.tray:
+    elif not app.tray or app.must_stay_visible():
         win.showMinimized()
     qt.exec()
     del mutex

@@ -16,6 +16,7 @@ import queue
 import random
 import threading
 import time
+from collections import deque
 
 from pynput import keyboard, mouse
 
@@ -83,6 +84,7 @@ class ClickEngine:
 
         # --- configuration (set by the app, then call rebuild()) ---
         self.volume = 0.75
+        self.tap_log = deque(maxlen=400)
         self.release_volume = 0.0
         self.pack = DEFAULT_PACK
         self.pitch = True
@@ -567,6 +569,7 @@ class ClickEngine:
                 self._held[ident] = (play, tier)
                 if play:
                     self._last_press = now
+                    self.tap_log.append(time.time())       # when, not which key: for the sync test, never saved
                     self._play(ident, "press", tier)
                     self.total_presses += 1
                     self.lifetime += 1

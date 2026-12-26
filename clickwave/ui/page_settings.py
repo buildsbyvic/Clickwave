@@ -58,7 +58,8 @@ class SettingsPage(Page):
         card.row("Always on top", Toggle(s["always_on_top"], self.set_top))
         self.tray_toggles = [Toggle(s["minimize_to_tray"], lambda v: app.set_global("minimize_to_tray", v)),
                              Toggle(s["close_to_tray"], lambda v: app.set_global("close_to_tray", v))]
-        card.row("Tray icon", Toggle(s["tray"], self.set_tray))
+        card.row("Tray icon", Toggle(s["tray"], self.set_tray),
+                 "While OBS captures Clickwave directly, it stays on the taskbar instead. OBS can't hear a hidden window.")
         card.row("Minimize to tray", self.tray_toggles[0])
         card.row("Close to tray", self.tray_toggles[1], "Quit from the tray icon instead.")
         for t in self.tray_toggles:

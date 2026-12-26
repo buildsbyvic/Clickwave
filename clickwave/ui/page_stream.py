@@ -29,6 +29,10 @@ class StreamPage(Page):
         self.col.addWidget(card)
         self.route_box = QVBoxLayout()
         self.col.addLayout(self.route_box)
+        card = Card()
+        card.row("Do your clicks match the video?", button("Sync test", app.sync_test, "wait"),
+                 "Reads a clip you record and tells you the exact Sync Offset for OBS.")
+        self.col.addWidget(card)
         self.dock_box = QVBoxLayout()
         self.col.addLayout(self.dock_box)
         self.overlay_box = QVBoxLayout()

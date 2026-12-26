@@ -56,6 +56,7 @@ class DockServer:
         self._clients = set()
         self._lock = threading.Lock()
         self._last_stats = None
+        self._stats = ""
 
     @property
     def running(self):
@@ -132,9 +133,10 @@ class DockServer:
                 q = queue.Queue(maxsize=800)
                 with server._lock:
                     server._clients.add(q)
-                    first = server._state
+                    first = [server._state] + ([server._stats] if server._stats else [])
                 try:
-                    self.wfile.write(f"data: {first}\n\n".encode())
+                    for msg in first:            # the counters move all the time, so they come separately
+                        self.wfile.write(f"data: {msg}\n\n".encode())
                     while server._httpd is not None:
                         try:
                             msg = q.get(timeout=10)
@@ -200,8 +202,11 @@ class DockServer:
     def stats(self, stats, message, testing=False):
         now = {"type": "stats", "stats": stats, "message": message, "testing": testing}
         if now != self._last_stats:
-            self._last_stats = now
-            self.send(now)
+            text = json.dumps(now)
+            with self._lock:
+                self._last_stats, self._stats = now, text
+            if self._clients:
+                self._broadcast(text)
 
     def send(self, msg):
         if self._clients:

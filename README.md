@@ -41,6 +41,8 @@ viewers hear your clicks again without your mic ever being involved.
 
 **Streaming**
 - **"Can OBS hear you?"** checks your setup and tells you what to fix: missing, muted or doubled sources, an old OBS, the wrong device. It only reads, it never changes OBS
+- **Sync test:** tap a key 10 times in OBS, click your character, and it tells you how late your clicks are and the exact
+  Sync Offset to type into OBS
 - App capture needs no virtual cable. Cable routing (VB-CABLE, Voicemeeter) is still there
 - **OBS dock:** Clickwave's controls as a panel inside OBS. Turn it on under *Stream*, copy the link, then in OBS use
   *Docks > Custom Browser Docks*
@@ -73,8 +75,8 @@ Hotkeys still accept macro input (a Stream Deck toggling Clickwave isn't cheatin
 
 **Limits, stated plainly:** Windows marks software-injected input, which is what Clickwave filters on. Input
 injected by a hardware device or a kernel driver looks like a real keyboard and can't be told apart. Clickwave is
-also only an audio source: how well clicks line up with your video depends on your OBS and audio-device sync offsets,
-which are outside the app.
+also only an audio source: how well clicks line up with your video depends on the sync offset in OBS. The sync test
+measures the right one, but you set it in OBS yourself.
 
 ## FAQ
 

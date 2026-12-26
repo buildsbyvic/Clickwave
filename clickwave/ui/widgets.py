@@ -98,6 +98,13 @@ class Card(QFrame):
         return lab
 
 
+PAGE_WIDTH = 1120                # past this, a switch ends up too far from its label
+
+
+def side_margin(width):
+    return max(20, (width - PAGE_WIDTH) // 2)
+
+
 class Page(QScrollArea):
     """A scrolling page. Its content lives in self.col."""
 
@@ -114,6 +121,11 @@ class Page(QScrollArea):
         self.col.setSpacing(12)
         self.setWidget(body)
         self.viewport().setAutoFillBackground(False)
+
+    def resizeEvent(self, e):
+        side = side_margin(self.width())
+        self.col.setContentsMargins(side, 4, side if side > 20 else 14, 20)
+        super().resizeEvent(e)
 
 
 class Toggle(QAbstractButton):
