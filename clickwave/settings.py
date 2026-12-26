@@ -9,17 +9,20 @@ import copy
 import json
 import os
 import shutil
+import time
 
 from .common import APPDATA_DIR, SETTINGS_PATH, log
+from .tuner import TUNE_DEFAULTS, clean_tune
 
 DEFAULT_INPUTS = ["vk:87", "vk:82", "key:up"]   # W, R, Up Arrow
 
 PROFILE_DEFAULTS = {
     "volume": 75,               # percent, 0-200
-    "release_volume": 0,        # percent of press volume, 0-100
+    "release_volume": 60,       # percent of press volume, 0-100
     "inputs": list(DEFAULT_INPUTS),
     "overrides": {},            # ident -> {"pack": name|None, "volume": pct|None}
-    "pack": "Default",
+    "pack": "Butter",
+    "tune": dict(TUNE_DEFAULTS),   # see tuner.py
     "pitch_variation": True,
     "humanize": False,
     "app_filter": False,        # only click while listed apps are focused
@@ -37,7 +40,7 @@ HOTKEY_ACTIONS = [
 ]
 
 GLOBAL_DEFAULTS = {
-    "version": 3,
+    "version": 5,
     "profiles": {"Default": copy.deepcopy(PROFILE_DEFAULTS)},
     "active_profile": "Default",
     "hotkeys": {"toggle": "key:f8", "vol_up": None, "vol_down": None,
@@ -70,11 +73,14 @@ GLOBAL_DEFAULTS = {
     "overlay_token": "",        # random secret in the overlay URL (generated on first launch)
     "overlay_url_notice": False,  # show the "your OBS URL changed" note until the new URL is copied
     "stats_files": False,
+    # games
+    "auto_switch": True,        # opening a profile's game switches to that profile and starts listening
+    "auto_stop": True,          # ...and closing it stops again
     # appearance
     "theme": "dark",
     "accent": "violet",
-    "snap": True,
     # state
+    "whats_new": "",            # version whose "what's new" note is still showing
     "window": None,             # [x, y, w, h]
     "tab": 0,
     "lifetime_clicks": 0,
@@ -100,10 +106,16 @@ def _same_type(value, default):
 def clean_profile(data):
     out = copy.deepcopy(PROFILE_DEFAULTS)
     if not isinstance(data, dict):
-        return out
+        data = {}
     for key, default in PROFILE_DEFAULTS.items():
         if key in data and _same_type(data[key], default):
             out[key] = copy.deepcopy(data[key])
+    # A profile saved without these used the defaults of its time, not today's.
+    if "pack" not in data:
+        out["pack"] = "Default"
+    if "release_volume" not in data:
+        out["release_volume"] = 0
+    out["tune"] = clean_tune(data.get("tune"))
     out["volume"] = max(0, min(200, out["volume"]))
     out["soft_ms"] = max(40, min(250, out["soft_ms"]))
     out["release_volume"] = max(0, min(100, out["release_volume"]))
@@ -141,6 +153,7 @@ def migrate_v2(data):
 class Settings:
     def __init__(self, path=SETTINGS_PATH):
         self.path = path
+        self.upgraded_from = None    # settings version we came from, if older
         self.data = copy.deepcopy(GLOBAL_DEFAULTS)
         self._load()
 
@@ -211,7 +224,7 @@ class Settings:
         except (OSError, ValueError) as e:
             # Keep the broken file so a later save can't destroy someone's setup.
             try:
-                shutil.copy2(self.path, self.path + ".bad")
+                shutil.copyfile(self.path, self.path + ".bad")
             except OSError:
                 pass
             log.warning("Settings unreadable, using defaults (copy kept as settings.json.bad): %s", e)
@@ -224,9 +237,12 @@ class Settings:
         loaded.setdefault("onboarded", True)
         # ...and keep the virtual-cable routing they already set up.
         loaded.setdefault("stream_mode", "cable")
+        self.upgraded_from = loaded.get("version", 3) if loaded.get("version", 3) != GLOBAL_DEFAULTS["version"] else None
+        if self.upgraded_from:
+            loaded.setdefault("auto_switch", False)      # never surprise an existing setup
 
         for key, default in GLOBAL_DEFAULTS.items():
-            if key in ("profiles", "hotkeys"):
+            if key in ("profiles", "hotkeys", "version"):
                 continue
             if key in loaded and (loaded[key] is None or _same_type(loaded[key], default)):
                 if loaded[key] is None and default is not None and key not in (
@@ -247,13 +263,22 @@ class Settings:
                 hotkeys[action] = value if (value is None or isinstance(value, str)) else None
         self.data["hotkeys"] = hotkeys
         self.data["lifetime_clicks"] = max(0, int(self.data["lifetime_clicks"]))
-        self.data["tab"] = max(0, min(2, int(self.data["tab"])))
+        self.data["tab"] = max(0, min(5, int(self.data["tab"])))
         if self.data["stream_mode"] not in ("app", "cable"):
             self.data["stream_mode"] = "app"
         for key in ("monitor_level", "stream_level"):
             self.data[key] = max(0, min(150, int(self.data[key])))
         if isinstance(self.data["best_test"], int):
             self.data["best_test"] = float(self.data["best_test"])
+
+    def backup(self):
+        """Keep the pre-upgrade file so going back to an older Clickwave loses nothing."""
+        try:
+            dst = f"{self.path}.v{self.upgraded_from}-{time.strftime('%Y%m%d')}.bak"
+            if os.path.exists(self.path) and not os.path.exists(dst):
+                shutil.copyfile(self.path, dst)
+        except OSError as e:
+            log.warning("Couldn't back up settings: %s", e)
 
     def save(self):
         try:

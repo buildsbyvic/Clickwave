@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Thanks for helping make Clickwave better!
-        **Easiest way:** in Clickwave open **Settings → About → Report a problem** - it fills in the technical details for you.
+        **Easiest way:** in Clickwave open **Settings → Report a problem** - it fills in the technical details for you.
   - type: textarea
     id: what
     attributes:

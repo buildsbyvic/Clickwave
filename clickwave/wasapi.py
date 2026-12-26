@@ -6,8 +6,10 @@ buffer and the Windows audio engine mixes the voices together, so no
 per-sample mixing ever happens in Python. Latency is roughly one engine
 period (~10 ms) versus 40-100 ms for the legacy waveOut API.
 
-Idle voices are stopped by `tidy()` so the app never holds the audio
-device awake (which would also block system sleep).
+While you're listening the voices are kept running ("warm"): a stopped
+output has to wake up first, which can shave the attack off a click after
+every pause. When you stop, or after ten quiet minutes, `tidy()` stops
+them again so the app doesn't keep the PC from sleeping.
 """
 
 import ctypes
@@ -164,6 +166,7 @@ class WasapiDevice:
         self.fmt = None          # (channels, rate, "f32" | "s16" | "s32")
         self.block = 0
         self.latency_ms = None
+        self.warm = False        # see set_warm
         self._voices = []
         self._lock = threading.Lock()
         self._open()
@@ -251,6 +254,22 @@ class WasapiDevice:
                 if e.hr == AUDCLNT_E_DEVICE_INVALIDATED:
                     self.dead = True
 
+    def set_warm(self, warm):
+        """Keep every voice running (silent) so a click never waits for the output to wake up."""
+        self.warm = warm
+        if not warm or not self.ok or self.dead:
+            return
+        for voice in list(self._voices):
+            with self._lock:           # one at a time, so a click arriving now isn't held up
+                try:
+                    if not voice.running and self.ok:
+                        vcall(voice.client, 10, [])  # Start
+                        voice.running = True
+                except COMError as e:
+                    if e.hr == AUDCLNT_E_DEVICE_INVALIDATED:
+                        self.dead = True
+                    return
+
     def _padding(self, voice):
         pad = wintypes.UINT()
         vcall(voice.client, 6, [_P(wintypes.UINT)], ctypes.byref(pad))  # GetCurrentPadding
@@ -271,7 +290,7 @@ class WasapiDevice:
 
     def tidy(self):
         """Stop voices that finished playing (frees the device to sleep)."""
-        if not self.ok or self.dead:
+        if not self.ok or self.dead or self.warm:
             return
         with self._lock:
             try:

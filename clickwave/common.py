@@ -7,7 +7,7 @@ import sys
 import threading
 
 APP_NAME = "Clickwave"
-APP_VERSION = "4.2.3"
+APP_VERSION = "5.0.0"
 APP_TAGLINE = "Click sounds for your inputs"
 
 # When bundled into a standalone .exe with PyInstaller, bundled files
@@ -19,7 +19,7 @@ else:
 BUNDLED_SOUNDS_DIR = os.path.join(BUNDLE_DIR, "sounds")
 ASSETS_DIR = os.path.join(BUNDLE_DIR, "assets")
 ICON_PATH = os.path.join(ASSETS_DIR, "clickwave.ico")
-LOGO_PATH = os.path.join(ASSETS_DIR, "logo_28.png")
+LOGO_PATH = os.path.join(ASSETS_DIR, "logo_64.png")
 
 # User data lives in %APPDATA% so it survives rebuilds.
 _ROAMING = os.environ.get("APPDATA") or os.path.expanduser("~")
@@ -27,6 +27,7 @@ APPDATA_DIR = os.path.join(_ROAMING, APP_NAME)
 SETTINGS_PATH = os.path.join(APPDATA_DIR, "settings.json")
 PACKS_DIR = os.path.join(APPDATA_DIR, "packs")
 LEGACY_SOUNDS_DIR = os.path.join(APPDATA_DIR, "sounds")   # v2 custom sounds
+HISTORY_PATH = os.path.join(APPDATA_DIR, "history.json")
 LOG_PATH = os.path.join(APPDATA_DIR, "clickwave.log")
 OLD_APPDATA_DIR = os.path.join(_ROAMING, "GD Click")      # before the rename
 
@@ -50,10 +51,10 @@ def migrate_from_gd_click():
         src, dst = os.path.join(OLD_APPDATA_DIR, name), os.path.join(APPDATA_DIR, name)
         try:
             if os.path.isdir(src):
-                shutil.copytree(src, dst, dirs_exist_ok=True)
+                shutil.copytree(src, dst, dirs_exist_ok=True, copy_function=shutil.copyfile)
                 copied.append(name)
             elif os.path.isfile(src):
-                shutil.copy2(src, dst)
+                shutil.copyfile(src, dst)
                 copied.append(name)
         except OSError as e:
             log.warning("Migration: couldn't copy %s: %s", name, e)

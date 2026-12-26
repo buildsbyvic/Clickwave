@@ -1,86 +1,43 @@
-"""On-screen popup for hotkey feedback (click-through, never steals focus).
+"""Small on-screen message for hotkeys: shows over the game, never takes focus or clicks."""
 
-Shows over borderless/windowed games. Exclusive-fullscreen games draw
-over everything, so the optional sound cue covers that case.
-"""
+from PySide6.QtCore import QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QFontMetrics, QGuiApplication, QPainter
+from PySide6.QtWidgets import QWidget
 
-import tkinter as tk
-
-from ..winutil import make_overlay, work_area
-from . import aa
-from .theme import F, S, T, blend
-from .widgets import measure
+from .theme import T, font
 
 
-class Toast:
-    def __init__(self, root):
-        self.root = root
-        self.win = None
-        self._hide_job = None
-        self._fade_job = None
+class Toast(QWidget):
+    def __init__(self):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
+                         | Qt.WindowTransparentForInput | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self._text, self._color = "", None
+        self._timer = QTimer(self, singleShot=True, interval=1300)
+        self._timer.timeout.connect(self.hide)
 
-    def _ensure(self):
-        if self.win is not None and self.win.winfo_exists():
-            return
-        self.win = tk.Toplevel(self.root)
-        self.win.withdraw()
-        self.win.wm_overrideredirect(True)
-        self.win.attributes("-topmost", True)
-        key = "#010203"
-        self.win.configure(bg=key)
-        self.win.attributes("-transparentcolor", key)
-        self.canvas = tk.Canvas(self.win, bg=key, highlightthickness=0, bd=0)
-        self.canvas.pack()
-        self.win.update_idletasks()
-        make_overlay(self.win)
+    def show_text(self, message, color=None, where="top"):
+        self._text, self._color = message, color or T.accent
+        w = QFontMetrics(font(16, 600)).horizontalAdvance(message) + 62
+        self.resize(w, 48)
+        area = QGuiApplication.primaryScreen().availableGeometry()
+        x = area.right() - w - 24 if where.endswith("right") else area.center().x() - w // 2
+        y = area.bottom() - 48 - 60 if where.startswith("bottom") else area.top() + 40
+        self.move(x, y)
+        self.show()
+        self.raise_()
+        self.update()
+        self._timer.start()
 
-    def show(self, text, color=None, position="top", duration=1300):
-        self._ensure()
-        for job in (self._hide_job, self._fade_job):
-            if job:
-                self.root.after_cancel(job)
-        self._hide_job = self._fade_job = None
-
-        font = F["toast"]
-        h = S(46)
-        w = measure(font, text) + S(64)
-        c = self.canvas
-        c.configure(width=w, height=h)
-        c.delete("all")
-        # Edge pixels blend toward the (transparent) key color, which reads
-        # as a soft dark rim - fine over games.
-        aa.rrect(c, 0, 0, w, h, h / 2, T.card, blend(T.card, color or T.accent, 0.55), S(1.5), bg="#010203")
-        cx, cy = S(26), h / 2
-        aa.circle(c, cx, cy, S(5), color or T.accent, bg=T.card)
-        c.create_text(cx + S(16), cy, text=text, anchor="w", fill=T.text, font=font)
-
-        left, top, right, bottom = work_area()
-        margin = S(36)
-        if position == "bottom":
-            x, y = (left + right - w) // 2, bottom - h - margin
-        elif position == "top-right":
-            x, y = right - w - margin, top + margin
-        elif position == "bottom-right":
-            x, y = right - w - margin, bottom - h - margin
-        else:
-            x, y = (left + right - w) // 2, top + margin
-        self.win.geometry(f"{w}x{h}+{x}+{y}")
-        self.win.attributes("-alpha", 0.97)
-        self.win.deiconify()
-        self.win.lift()
-        self._hide_job = self.root.after(duration, self._fade)
-
-    def _fade(self, alpha=0.97):
-        alpha -= 0.12
-        if alpha <= 0 or self.win is None:
-            if self.win is not None:
-                self.win.withdraw()
-            self._fade_job = None
-            return
-        self.win.attributes("-alpha", alpha)
-        self._fade_job = self.root.after(22, lambda: self._fade(alpha))
-
-    def destroy(self):
-        if self.win is not None:
-            self.win.destroy()
-            self.win = None
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(T.rail))
+        p.drawRoundedRect(QRectF(self.rect()), 14, 14)
+        p.setBrush(QColor(self._color))
+        p.drawEllipse(QRectF(18, 19, 10, 10))
+        p.setPen(QColor(T.text))
+        p.setFont(font(16, 600))
+        p.drawText(QRectF(38, 0, self.width() - 48, 48), Qt.AlignVCenter | Qt.AlignLeft, self._text)

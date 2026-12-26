@@ -20,27 +20,28 @@ viewers hear your clicks again without your mic ever being involved.
 
 ## Features
 
-**Clicks that feel real**
-- ~10 ms engine latency (WASAPI device period), every click its own voice so spam never stutters
-- Only the keys / mouse buttons you choose make sound - held keys don't repeat
-- **Spam dynamics** - fast taps automatically play softer clicks, like a real switch (uses the pack's soft clicks or generates them)
-- Release clicks, pitch variation, humanize, per-input pack / level / stereo pan (P1 left, P2 right)
+**Sounds**
+- Nine built-in clicks made for Clickwave, from deep and thocky (*Butter*, *Thock*, *Marble*) to barely there (*Cloud*), plus the original *Classic*
+- **Tuner:** thock, softness, length and pitch for any sound. Save the result as your own
+- Every sound plays at the same loudness, so switching never blasts your ears
+- **Record your own keyboard:** Clickwave finds every click, splits presses from key-ups, and lets you trim by hand
+- Import **GD clickpacks**, **Mechvibes packs** or plain audio files, and share yours as a `.zip`
+- Softer clicks when you spam, small pitch and loudness changes, and a separate sound, level and side per key
 
-**Built for streaming**
-- **Stream routing:** the default is OBS *Application Audio Capture* of Clickwave.exe, so no virtual cable is needed. Virtual-cable routing (VB-CABLE / Voicemeeter auto-detected, separate outputs and levels for *you* and *the stream*) is still there under *Settings > Audio output* for setups that need it
-- "Mute myself" hotkey (virtual-cable routing only: the stream keeps hearing clicks while you don't)
-- **Stream overlay** - a live input display + CPS counter as an OBS Browser source, with a built-in designer: drag keys into any layout, rename or widen them, pick sizes and colors, choose which stats show and where. Changes appear in OBS instantly and it stays sharp at any size
-- Test button per output device to confirm OBS hears it
+**Games**
+- Give a profile its games: open one, and Clickwave switches to that profile and starts. Close it, and it stops
+- Or only click while the game is in front
 
-**Any sound you want**
-- **Record your own keyboard** - Clickwave finds every click in the recording, separates press and release, and lets you fine-tune or hand-edit every clip
-- Import **GD clickpacks** (`player1/clicks, softclicks, releases...`), **Mechvibes packs**, or plain audio files (WAV, MP3, OGG, M4A, FLAC, WMA, video)
-- Pack editor, export / share packs as `.zip`
+**Streaming**
+- **"Can OBS hear you?"** checks your setup and tells you what to fix: missing, muted or doubled sources, an old OBS, the wrong device. It only reads, it never changes OBS
+- App capture needs no virtual cable. Cable routing (VB-CABLE, Voicemeeter) is still there
+- **Key overlay:** your keys and CPS as an OBS Browser source, with a drag-and-drop designer
 
-**Stays out of your way**
-- In-game hotkeys with Ctrl/Shift/Alt combos (start/stop, volume, next profile, mute)
-- Profiles per game, "only click in these apps", tray mode, launch with Windows
-- CPS test, live stats, light/dark themes and accent colors
+**History**
+- Every session with its CPS graph and clicks per key. It stays on your PC
+
+**The rest**
+- About 10 ms engine latency (WASAPI device period), hotkeys that work in game, a CPS test, tray mode, light and dark
 
 ## Fair play
 
@@ -51,7 +52,8 @@ Clickwave is built to make it hard to fake a run by accident or on purpose:
 - **No delay is possible.** There's no offset setting, and silence before a clip's attack is trimmed when a pack
   loads, so a pack can't hide a delay in its own files. (The sound then takes the audio engine's ~10 ms, see below.)
 - **Previews never reach the stream.** Test buttons and pack previews play on your speakers only; the stream device
-  test is limited to one click per second.
+  test is limited to one click per second. (With app capture there is no separate stream device: OBS records everything
+  Clickwave plays, previews included.)
 
 Hotkeys still accept macro input (a Stream Deck toggling Clickwave isn't cheating).
 
@@ -88,7 +90,10 @@ audio driver or OBS).
 (latest version) - or browse all versions on the [Releases page](https://github.com/buildsbyvic/Clickwave/releases).
 
 Run it - no installer. Settings and packs live in `%APPDATA%\Clickwave`. Clickwave can tell you when a new version
-is out (*Settings > About*; it only asks GitHub for the latest version number, and you can turn it off).
+is out (*Settings*; it only asks GitHub for the latest version number, and you can turn it off).
+
+> **Coming from version 4?** Your settings, sounds and profiles carry over, and a backup of the old settings is kept. If
+> OBS captures the app directly, open that source once and pick `Clickwave.exe` again. Virtual cable setups need nothing.
 
 > Windows SmartScreen or antivirus may warn about a new, unsigned app that listens to the keyboard (it has to, to
 > click when you press a key). The full source is here to inspect, and you can build the exe yourself.
@@ -98,46 +103,44 @@ Clickwave tells you if it's missing.
 
 ## Build from source
 
-Requires Python 3.10+ on Windows.
+Requires Python 3.10 to 3.13 on Windows (Qt 6.8 LTS doesn't support 3.14).
 
 ```bash
-py -m pip install -r requirements-dev.txt
-py clickwave.py                                  # run from source
-py -m unittest discover -s tests -t .            # run the tests
-py -m PyInstaller --noconfirm Clickwave.spec     # build dist\Clickwave.exe
-py tools\make_icon.py                            # re-render the logo / icon (optional)
+py -3.13 -m pip install -r requirements-dev.txt
+py -3.13 clickwave.py                                  # run from source
+py -3.13 -m unittest discover -s tests -t .            # run the tests
+py -3.13 tests\smoke_launch.py                         # build the whole window without showing it
+py -3.13 -m PyInstaller --noconfirm Clickwave.spec     # build dist\Clickwave.exe
 ```
 
-Only one third-party package at runtime (`pynput`, pinned). Audio output (WASAPI / waveOut), decoding (Media Foundation), the tray
-icon and the OBS overlay server are all implemented with the Python standard library + `ctypes`.
+`tools\make_sounds.py` (needs numpy) re-creates the built-in sounds and `tools\make_icon.py` the logo.
+
+Two runtime packages, both pinned: `pynput` (key and mouse hooks) and `PySide6-Essentials` (Qt, the window). Audio output
+(WASAPI / waveOut), decoding (Media Foundation), the tuner and the overlay server use only Python's standard library.
 
 ## Project layout
 
 | Path | What's there |
 |---|---|
 | `clickwave/engine.py` | input hooks, fair-play filtering, hotkeys, spam dynamics, playback |
-| `clickwave/wasapi.py`, `winmm.py`, `audio.py` | low-latency + compatibility output, device management |
-| `clickwave/decode.py`, `ogg.py` | WAV, Media Foundation and OGG Vorbis decoding |
-| `clickwave/slicer.py` | click detection for recordings |
-| `clickwave/sounds.py` | packs, importers (clickpacks, Mechvibes, files, zip) |
+| `clickwave/wasapi.py`, `winmm.py`, `audio.py` | low-latency and compatibility output, device management |
+| `clickwave/sounds.py`, `tuner.py` | sounds, importers, tuning and loudness matching |
+| `clickwave/decode.py`, `ogg.py`, `slicer.py` | audio decoding, click detection for recordings |
+| `clickwave/games.py`, `obs.py`, `history.py` | per-game switching, the OBS check, session history |
 | `clickwave/overlay.py` | OBS overlay server |
-| `clickwave/ui/` | the window, widgets, antialiased drawing, importer, pack editor |
-| `tools/make_icon.py` | renders the logo and `.ico` |
+| `clickwave/ui/` | the window: `app.py` (controller), one `page_*.py` per page, the pop-up tools |
 
 ## Troubleshooting
 
-- **No sound:** is it *Listening*? Volume above 0? An output enabled in Settings? App filter off (or the game added)?
-  Use the play button next to each output.
-- **OBS doesn't hear it:** in OBS add *Sources > + > Application Audio Capture (BETA)* and choose `Clickwave.exe`
-  (it appears in the list once Clickwave has played a sound; needs OBS 28+ and Windows 10 2004+). If you use a
-  virtual cable instead, switch *Stream routing* to *Virtual cable*, turn on *Send clicks to stream*, press the
-  stream device's play button, and add the cable as an audio input in OBS.
+- **No sound:** did you press *Start*? Volume above 0? If *Only click inside these games* is on, is the game in front?
+  Use the play button next to the device in *Settings*.
+- **OBS doesn't hear it:** open the *Stream* page. It checks each step and says what to fix.
 - **A macro-remapped key doesn't click:** by design - see *Fair play*.
-- Errors explain themselves; the log is under *Settings > About > Log*.
+- Errors explain themselves; the log is under *Settings*.
 
 ## Reporting a problem
 
-In Clickwave, open **Settings > About > Report a problem**. A short form opens on GitHub with your version and audio
+In Clickwave, open **Settings > Report a problem**. A short form opens on GitHub with your version and audio
 setup already filled in (your Windows user name is hidden) - just describe what happened and submit.
 Ideas are welcome too: [suggest a feature](https://github.com/buildsbyvic/Clickwave/issues/new?template=feature_request.yml).
 
@@ -148,3 +151,6 @@ Copyright © 2026 buildsbyvic
 Clickwave is free software: you can use, share and modify it under the terms of the
 [GNU General Public License v3.0](LICENSE). Modified versions must stay open source under the same license and keep
 this copyright notice.
+
+Uses [Qt for Python](https://www.qt.io/qt-for-python) (LGPL v3), [pynput](https://github.com/moses-palmer/pynput) (LGPL v3)
+and icons from [Lucide](https://lucide.dev) (ISC).

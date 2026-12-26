@@ -25,8 +25,11 @@ from .sounds import (
     DEFAULT_PACK, FALLBACK, HUMANIZE_GAINS, TIERS, SoundBank, get_pack, render_buffer, synth_cue,
 )
 from .decode import to_format
+from .tuner import tune_key
 from .winutil import OWN_PID, ForegroundTracker
 
+
+KEEP_AWAKE_SECONDS = 600     # without a click this long, the output may sleep even while listening
 
 LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED = 0x10, 0x02
 LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED = 0x01, 0x02
@@ -47,6 +50,7 @@ class Voice:
     def __init__(self):
         self.tables = {}     # (kind, tier) -> {device key: [ctypes buffers]}
         self.counts = {}     # (kind, tier) -> number of variants
+        self.outlines = {}   # (kind, tier) -> [outline of each variant], for the live waveform
         self._last = {}
 
     def resolve(self, kind, tier):
@@ -82,6 +86,7 @@ class ClickEngine:
         self.pack = DEFAULT_PACK
         self.pitch = True
         self.humanize = False
+        self.tune = None
         self.overrides = {}
         self.watched = frozenset()
         self.hotkeys = {}            # combo -> action
@@ -103,6 +108,7 @@ class ClickEngine:
         self.counts = collections.Counter()
         self.banks = {}
         self.last_errors = {}
+        self._seen = {}              # ident -> time of its last key-down event (see _handle)
         self._held = {}              # ident -> (press was played, tier)
         self._kb_injected = False    # set per event by the hook filters
         self._mouse_injected = False
@@ -110,6 +116,7 @@ class ClickEngine:
         self._last_injected_note = 0.0
         self._last_device_test = 0.0
         self._last_press = 0.0
+        self._warm_from = 0.0
         self._hotkey_held = set()
         self._mods = {}
         self._press_times = collections.deque(maxlen=1024)
@@ -158,14 +165,15 @@ class ClickEngine:
             self.events.put(("rebuilt",))
 
     def _load_bank(self, name, pitch, reload):
+        tune = self.tune
         bank = self.banks.get(name)
-        if bank is not None and not reload and bank.pitch == pitch:
+        if bank is not None and not reload and bank.pitch == pitch and bank.tune == tune_key(tune):
             return bank
         pack = get_pack(name)
         if pack is None:
             return None
         bank = SoundBank(pack)
-        bank.load(pitch)
+        bank.load(pitch, tune)
         self.banks[name] = bank
         self.last_errors[name] = bank.errors
         return bank
@@ -228,6 +236,7 @@ class ClickEngine:
                             table[dev.key] = [render_buffer(s, dvol * g, fmt, nch, pan)
                                               for s in bank.converted(kind_name, tier, nch, rate) for g in gains]
                     v.tables[(kind_name, tier)] = table
+                    v.outlines[(kind_name, tier)] = [(o, kvol) for o in bank.envelopes[(kind_name, tier)] for g in gains]
                     v.counts[(kind_name, tier)] = len(bank.clips[(kind_name, tier)]) * len(gains)
             voices[vk] = v
 
@@ -259,6 +268,9 @@ class ClickEngine:
             bufs = table.get(dev.key)
             if bufs and idx < len(bufs):
                 dev.play(bufs[idx])
+        outlines = voice.outlines.get((kind, tier))
+        if outlines and idx < len(outlines):
+            self.events.put(("wave", kind, outlines[idx], time.perf_counter()))
 
     def tier_for(self, gap):
         """Which click tier a press gets, from the time since the last one."""
@@ -301,6 +313,9 @@ class ClickEngine:
             idx = voice.pick(kind, tier)
             table = voice.tables.get((kind, tier), {})
             targets = self._preview_targets()
+            outlines = voice.outlines.get((kind, tier))
+            if outlines and idx < len(outlines):
+                self.events.put(("wave", kind, outlines[idx], time.perf_counter()))
             for dev in targets:
                 bufs = table.get(dev.key)
                 if bufs and idx < len(bufs):
@@ -377,7 +392,15 @@ class ClickEngine:
         threading.Thread(target=work, daemon=True).start()
 
     def tidy(self):
+        """Called about once a second: keep the output awake while it's in use, let it sleep otherwise."""
+        quiet = time.perf_counter() - max(self._last_press, self._warm_from)
+        self.audio.set_warm(self.running and quiet < KEEP_AWAKE_SECONDS)
         self.audio.tidy()
+
+    def set_running(self, running):
+        self.running = running
+        self._warm_from = time.perf_counter()
+        self._play_jobs.put(self.tidy)
 
     # ============================================================
     # Stats
@@ -524,9 +547,14 @@ class ClickEngine:
                         self.events.put(("injected", ident))
                 return
             if pressed:
-                if ident in self._held:
-                    return  # OS key-repeat while held
                 now = time.perf_counter()
+                last, self._seen[ident] = self._seen.get(ident, 0.0), now
+                if ident in self._held:
+                    if now - last < 1.2:
+                        return  # OS key-repeat while held
+                    # Repeats arrive faster than this, so it's a new press: Windows swallowed the
+                    # key-up (lock screen, UAC prompt), which used to eat the next click.
+                    self._held.pop(ident, None)
                 play = self.running and self._filter_ok()
                 tier = self.tier_for(now - self._last_press)
                 self._held[ident] = (play, tier)
@@ -537,6 +565,7 @@ class ClickEngine:
                     self.lifetime += 1
                     self.counts[ident] += 1
                     self._press_times.append(now)
+                    self.events.put(("played", ident))
                 self.events.put(("hit", ident, True))
             else:
                 if ident not in self._held:

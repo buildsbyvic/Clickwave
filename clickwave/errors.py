@@ -58,4 +58,4 @@ def friendly(error, title="Something went wrong"):
         if any(n.lower() in text.lower() for n in needles):
             return rtitle, summary, fix
     return (title, text or "An unexpected error happened.",
-            "If it keeps happening, open Settings > About > Log and include it when reporting the problem.")
+            "If it keeps happening, open Settings > Log and include it when reporting the problem.")
