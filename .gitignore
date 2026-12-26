@@ -9,9 +9,7 @@ __pycache__/
 *.pyo
 
 # local backups of old versions (not part of the project)
-backup_v1/
-backup_v2/
-backup_v3/
+backup_v*/
 
 # editor / OS clutter
 .vscode/
