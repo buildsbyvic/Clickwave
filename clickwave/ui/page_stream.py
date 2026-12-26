@@ -29,12 +29,15 @@ class StreamPage(Page):
         self.col.addWidget(card)
         self.route_box = QVBoxLayout()
         self.col.addLayout(self.route_box)
+        self.dock_box = QVBoxLayout()
+        self.col.addLayout(self.dock_box)
         self.overlay_box = QVBoxLayout()
         self.col.addLayout(self.overlay_box)
         self.col.addStretch(1)
         self.timer = QTimer(self, interval=2000)
         self.timer.timeout.connect(self.check)
         self.build_route()
+        self.build_dock()
         self.build_overlay()
 
     # ---------------- check ----------------
@@ -133,6 +136,35 @@ class StreamPage(Page):
         self.app.rebuild_soon()
         self.app.save_soon()
 
+    # ---------------- dock ----------------
+    def build_dock(self):
+        clear_layout(self.dock_box)
+        app, s = self.app, self.app.settings
+        card = Card("OBS dock")
+        sw = Toggle(s["dock"], app.set_dock)
+        sw.setAccessibleName("OBS dock")
+        card.head.addWidget(sw)
+        if not s["dock"]:
+            card.box.addWidget(text("Put Clickwave's controls inside OBS.", "muted"))
+        elif not app.dock.running:
+            warn = text("Couldn't start it. Another program is using the same ports. Restart your PC and try again.", wrap=True)
+            recolor(warn, T.warn)
+            card.box.addWidget(warn)
+        else:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            url = QLineEdit(app.dock.url)
+            url.setReadOnly(True)
+            url.setAccessibleName("Dock link")
+            url.setCursorPosition(0)
+            row.addWidget(url, 1)
+            row.addWidget(button("Copy link", app.copy_dock_url, "copy", "primary"))
+            card.box.addLayout(row)
+            card.row("In OBS: Docks, Custom Browser Docks. Name it, paste the link, Apply.", None,
+                     "Then drag it by its title to where you want it. Keep the link to yourself: anyone using this PC with "
+                     "the link can control Clickwave.")
+        self.dock_box.addWidget(card)
+
     # ---------------- overlay ----------------
     def build_overlay(self):
         clear_layout(self.overlay_box)
@@ -181,7 +213,9 @@ class StreamPage(Page):
         QTimer.singleShot(0, self.build_overlay)
 
     def on_changed(self, topic):
-        if topic == "overlay":
+        if topic == "dock":
+            QTimer.singleShot(0, self.build_dock)
+        elif topic == "overlay":
             QTimer.singleShot(0, self.build_overlay)
         elif topic in ("stream_mode", "devices"):
             QTimer.singleShot(0, self.build_route)

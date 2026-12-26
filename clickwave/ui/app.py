@@ -21,6 +21,7 @@ from ..common import (
     migrate_from_gd_click, setup_logging,
 )
 from ..decode import AUDIO_EXTENSIONS, NEEDS_WEB_MEDIA_EXTENSIONS, DecodeError
+from ..dock import DockServer
 from ..engine import ClickEngine
 from ..errors import friendly
 from ..games import GameWatcher
@@ -85,6 +86,9 @@ class App(QObject):
         self.engine = ClickEngine(self.bridge, self.audio)
         self.lifetime_base = s["lifetime_clicks"]
         self.overlay = OverlayServer()
+        self.dock = DockServer(lambda *cmd: self.run_ui.emit(lambda: self.dock_command(*cmd)), self.dock_state)
+        self._down = set()
+        self._dock_packs = None      # list for the dock, rebuilt when sounds change
 
         self.capture = None            # None | "input" | ("hotkey", action)
         self.capture_token = None
@@ -110,6 +114,10 @@ class App(QObject):
         if s["overlay"]:
             self.overlay.start(s["overlay_port"])
         self.push_overlay_keys()
+        self.dock.token = s["dock_token"] = s["dock_token"] or secrets.token_urlsafe(16)
+        if s["dock"]:
+            self.dock.start(s["dock_port"])
+        self.changed.connect(self.on_dock_topic)
         self.setup_tray()
         self.sync_autostart()
 
@@ -291,11 +299,15 @@ class App(QObject):
                 _, ident, down = ev
                 self.hit.emit(ident, down)
                 self.overlay.hit(ident, down)
+                (self._down.add if down else self._down.discard)(ident)
+                self.dock.send({"type": "hit", "id": ident, "down": down})
                 if down and self.cps_test is not None:
                     self._test_hit()
             elif kind == "wave":
                 outline, gain = ev[2]
                 self.wave.emit(outline, gain, ev[3])
+                if self.dock.connected:
+                    self.dock.send({"type": "wave", "gain": gain, "outline": [round(v, 3) for v in outline]})
             elif kind == "played":
                 self.last_click = time.time()
                 self.history.click(ev[1])
@@ -438,12 +450,14 @@ class App(QObject):
     def set_volume(self, v):
         self.settings.pset("volume", v)
         self.engine.volume = v / 100.0
+        self.dock_soon()
         self.rebuild_soon()
         self.save_soon()
 
     def set_release(self, v):
         self.settings.pset("release_volume", v)
         self.engine.release_volume = v / 100.0
+        self.dock_soon()
         self.rebuild_soon()
         self.save_soon()
 
@@ -867,6 +881,77 @@ class App(QObject):
         from .overlay_editor import OverlayEditor
         OverlayEditor(self).present()
 
+    # ============================================================
+    # OBS dock
+    # ============================================================
+    def set_dock(self, on):
+        self.settings["dock"] = on
+        self._dock_packs = None
+        if on:
+            self.dock.start(self.settings["dock_port"])
+        else:
+            self.dock.stop()
+        self.changed.emit("dock")
+        self.save_soon()
+
+    def copy_dock_url(self):
+        QGuiApplication.clipboard().setText(self.dock.url)
+        self.say("Link copied", "ok")
+
+    def dock_soon(self):
+        if self.dock.running:
+            self.later("dock", 30, self.dock.refresh)
+
+    def on_dock_topic(self, topic):
+        if not self.dock.running:
+            return
+        if topic == "packs":
+            self._dock_packs = None
+        if topic == "stats":
+            self.dock.stats(self.stats(), list(self.center_message()))
+        elif topic in ("running", "profile", "inputs", "pack", "packs", "volume", "hotkeys", "games", "look"):
+            self.dock_soon()
+
+    def dock_state(self):
+        s, hk = self.settings, self.settings["hotkeys"].get("toggle")
+        if self._dock_packs is None:
+            self._dock_packs = [{"name": p.name, "title": p.title, "blurb": p.blurb, "builtin": p.builtin}
+                                for p in sounds.list_packs()]
+        names = {"on": "on_accent", "side": "cap_side"}
+        return {
+            "theme": {k: getattr(T, names.get(k, k)) for k in ("bg", "card", "well", "raised", "hover", "line", "text", "muted",
+                                                               "faint", "track", "accent", "on", "cap", "side")},
+            "running": self.engine.running, "hotkey": input_label(hk) if hk else "",
+            "pack": s.p("pack"), "volume": s.p("volume"), "release": s.p("release_volume"),
+            "packs": self._dock_packs,
+            "keys": [{"id": i, "label": input_label(i).split(" ")[0] if input_label(i)[:1] in "↑↓←→" else input_label(i),
+                      "down": i in self._down} for i in s.p("inputs")],
+            "stats": self.stats(), "message": list(self.center_message()),
+        }
+
+    def dock_command(self, name, value):
+        """A click in the dock. Same functions the window uses, so the same rules apply."""
+        if self.quitting:
+            return
+        if name == "running":
+            self.set_running(value, feedback=False)
+        elif name in ("volume", "release"):
+            if name == "volume":
+                self.set_volume(max(0, min(200, value)))
+            else:
+                self.set_release(max(0, min(100, value)))
+            self.changed.emit("volume")
+        elif name == "pack" and any(p.name == value for p in sounds.list_packs()):
+            self.select_pack(value)
+        elif name == "profile":
+            self.switch_profile(value)
+        elif name == "preview":
+            self.preview()
+        elif name == "test":
+            self.start_cps_test()
+        elif name == "show":
+            self.win.show_front()
+
     def open_stats_folder(self):
         os.makedirs(STATS_DIR, exist_ok=True)
         winutil.open_path(STATS_DIR)
@@ -883,6 +968,7 @@ class App(QObject):
         s["theme"], s["accent"] = theme or s["theme"], accent or s["accent"]
         apply_theme(s["theme"], s["accent"])
         self.push_overlay_keys()
+        self.changed.emit("look")
         QTimer.singleShot(0, self.win.rebuild)      # not from inside the control being replaced
         self.save_soon()
 
@@ -901,9 +987,12 @@ class App(QObject):
         def do():
             self.set_running(False, feedback=False)
             self.overlay.stop()
-            token = self.settings["overlay_token"]
+            self.dock.stop()
+            keep = {k: self.settings[k] for k in ("overlay_token", "dock_token")}      # links in OBS stay valid
             self.settings.reset()
-            self.settings["overlay_token"] = token
+            for k, v in keep.items():
+                self.settings[k] = v
+            self._down.clear()
             self.settings["onboarded"] = True
             self.apply_devices()
             self.apply_engine_config()
@@ -1075,6 +1164,7 @@ class App(QObject):
         if self.tray:
             self.tray.hide()
         self.overlay.stop()
+        self.dock.stop()
         self.toast.close()
         if self.win:
             self.win.close()
@@ -1310,6 +1400,10 @@ def selftest():
     for mode in ("cable", "app"):
         app.set_stream_mode(mode)
         qt.processEvents()
+    app.set_dock(True)
+    if not app.dock.running:
+        problems.append("dock didn't start")
+    qt.processEvents()
     app.set_running(True, feedback=False)
     qt.processEvents()
     app.quit()

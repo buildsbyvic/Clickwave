@@ -35,6 +35,8 @@ viewers hear your clicks again without your mic ever being involved.
 **Streaming**
 - **"Can OBS hear you?"** checks your setup and tells you what to fix: missing, muted or doubled sources, an old OBS, the wrong device. It only reads, it never changes OBS
 - App capture needs no virtual cable. Cable routing (VB-CABLE, Voicemeeter) is still there
+- **OBS dock:** Clickwave's controls as a panel inside OBS. Turn it on under *Stream*, copy the link, then in OBS use
+  *Docks > Custom Browser Docks*
 - **Key overlay:** your keys and CPS as an OBS Browser source, with a drag-and-drop designer
 
 **History**
@@ -127,7 +129,7 @@ Two runtime packages, both pinned: `pynput` (key and mouse hooks) and `PySide6-E
 | `clickwave/sounds.py`, `tuner.py` | sounds, importers, tuning and loudness matching |
 | `clickwave/decode.py`, `ogg.py`, `slicer.py` | audio decoding, click detection for recordings |
 | `clickwave/games.py`, `obs.py`, `history.py` | per-game switching, the OBS check, session history |
-| `clickwave/overlay.py` | OBS overlay server |
+| `clickwave/overlay.py`, `dock.py` | OBS key overlay, OBS control dock (both local only) |
 | `clickwave/ui/` | the window: `app.py` (controller), one `page_*.py` per page, the pop-up tools |
 
 ## Troubleshooting

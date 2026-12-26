@@ -71,6 +71,9 @@ GLOBAL_DEFAULTS = {
     "overlay_port": 24730,
     "overlay_style": {},        # see overlay.DEFAULT_STYLE
     "overlay_token": "",        # random secret in the overlay URL (generated on first launch)
+    "dock": False,              # controls inside OBS, see dock.py
+    "dock_port": 24750,
+    "dock_token": "",           # its own secret: this page can change settings, the overlay can't
     "overlay_url_notice": False,  # show the "your OBS URL changed" note until the new URL is copied
     "stats_files": False,
     # games

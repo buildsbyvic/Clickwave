@@ -200,6 +200,7 @@ class PlayPage(Page):
             self.build_detail()
         elif topic == "volume" and self.volume is not None:
             self.volume.set(self.app.settings.p("volume"))
+            self.release.set(self.app.settings.p("release_volume"))
         elif topic == "news":
             self.build_news()
 
