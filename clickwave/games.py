@@ -12,6 +12,11 @@ class GameWatcher:
         self.game = None           # exe we're currently following
         self.pid = None
         self.started = False       # did we start listening for it?
+        self._again = False
+
+    def look_again(self):
+        """The list of games changed: judge the one in front once more, but remember what we started."""
+        self._again = True
 
     @staticmethod
     def profile_for(exe, profiles, active):
@@ -35,7 +40,8 @@ class GameWatcher:
                 running = False
             self.game = self.pid = None
             self.started = False
-        if front_exe and (front_exe, front_pid) != (self.game, self.pid):
+        if front_exe and (self._again or (front_exe, front_pid) != (self.game, self.pid)):
+            self._again = False
             name = self.profile_for(front_exe, profiles, active)
             if name is not None:
                 self.game, self.pid = front_exe, front_pid

@@ -21,16 +21,18 @@ from collections import deque
 from pynput import keyboard, mouse
 
 from .common import log
-from .inputs import MODIFIERS, key_to_id, make_combo
+from .inputs import MODIFIERS, key_to_id, make_combo, vk_of
 from .sounds import (
     DEFAULT_PACK, FALLBACK, HUMANIZE_GAINS, TIERS, SoundBank, get_pack, render_buffer, synth_cue,
 )
-from .decode import resample, to_format
+from .decode import fade, resample, to_format
 from .tuner import tune_key
 from .winutil import OWN_PID, ForegroundTracker
 
 
 KEEP_AWAKE_SECONDS = 600     # without a click this long, the output may sleep even while listening
+REPEAT_SECONDS = 1.2         # a held key repeats faster than this
+HOOK_MISSES = 2              # this many key presses Windows didn't tell us about: hook again
 
 LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED = 0x10, 0x02
 LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED = 0x01, 0x02
@@ -39,6 +41,13 @@ _MOD_VKS = {"ctrl": (0x11,), "shift": (0x10,), "alt": (0x12,), "win": (0x5B, 0x5
 _user32 = ctypes.WinDLL("user32")
 _user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
 _user32.GetAsyncKeyState.restype = ctypes.c_short
+
+
+def fit_clip(samples, nch, room):
+    """A clip longer than the output's buffer would stop dead, with a pop. Fade it out instead."""
+    if not room or len(samples) // nch <= room:
+        return samples
+    return fade(samples[:room * nch], nch, 0, room // 20)
 
 
 def _physically_down(mod):
@@ -114,6 +123,10 @@ class ClickEngine:
         self.last_errors = {}
         self._seen = {}              # ident -> time of its last key-down event (see _handle)
         self._held = {}              # ident -> (press was played, tier)
+        self._let_go = set()         # keys just picked in a capture: silent until they're released
+        self._hook_events = {"kb": 0, "mouse": 0}
+        self._hook_seen = {}
+        self._hook_misses = {"kb": 0, "mouse": 0}
         self._kb_injected = False    # set per event by the hook filters
         self._mouse_injected = False
         self.injected_ignored = 0
@@ -136,6 +149,8 @@ class ClickEngine:
         # --- worker ---
         self._want = threading.Event()
         self._reload = False
+        self._dirty = False
+        self._mend = ()
         self._stopping = False
         self._worker = threading.Thread(target=self._work, name="ClickwaveRender", daemon=True)
         self._worker.start()
@@ -154,7 +169,17 @@ class ClickEngine:
     def rebuild(self, reload_packs=False):
         if reload_packs:
             self._reload = True
+        self._dirty = True
         self._want.set()
+
+    def mend(self, keys):
+        """Try outputs that wouldn't open or stopped working again. Renders only if one of them is back."""
+        self._mend = tuple(keys)
+        self._want.set()
+
+    def _back(self, keys):
+        found = [self.audio.open(k) for k in keys]
+        return any(dev is not None and dev.ok for dev in found)
 
     def _work(self):
         while True:
@@ -162,7 +187,11 @@ class ClickEngine:
             self._want.clear()
             if self._stopping:
                 return
+            mend, self._mend = self._mend, ()
             try:
+                if not self._dirty and not self._back(mend):
+                    continue
+                self._dirty = False
                 self._do_rebuild()
             except Exception:
                 log.exception("Rebuild failed")
@@ -237,7 +266,8 @@ class ClickEngine:
                         nch, rate, fmt = dev.fmt
                         dvol = kvol * levels.get(dev.key, 1.0)
                         if dvol > 0:
-                            table[dev.key] = [render_buffer(s, dvol * g, fmt, nch, pan)
+                            room = getattr(dev, "room", None)
+                            table[dev.key] = [render_buffer(fit_clip(s, nch, room), dvol * g, fmt, nch, pan)
                                               for s in bank.converted(kind_name, tier, nch, rate, tone) for g in gains]
                     v.tables[(kind_name, tier)] = table
                     v.outlines[(kind_name, tier)] = [(o, kvol) for o in bank.envelopes[(kind_name, tier)] for g in gains]
@@ -447,10 +477,12 @@ class ClickEngine:
     # click, a chip highlight, a CPS count or an overlay key - so the sound
     # always comes from a real key moving, at the moment it moved.
     def _kb_filter(self, msg, data):
+        self._hook_events["kb"] += 1
         self._kb_injected = bool(data.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED))
         return True
 
     def _mouse_filter(self, msg, data):
+        self._hook_events["mouse"] += 1
         self._mouse_injected = bool(data.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED))
         return True
 
@@ -475,6 +507,43 @@ class ClickEngine:
         elif not needed and self._mouse_listener is not None:
             self._mouse_listener.stop()
             self._mouse_listener = None
+
+    def check_hooks(self):
+        """Windows drops an input hook without a word when it once answers too slowly (a PC under heavy load), and then
+        every click stays silent. Compare with the real key state, and hook again when presses went by unseen.
+        Call about twice a second. Returns the names of the hooks it restarted."""
+        back = []
+        for name, listener in (("kb", self._kb_listener), ("mouse", self._mouse_listener)):
+            if listener is None:
+                self._hook_seen.pop(name, None)
+                continue
+            keys = [vk for vk in map(vk_of, self.watched | set(self.hotkeys))
+                    if vk is not None and (vk < 7) == (name == "mouse")]
+            pressed = [_user32.GetAsyncKeyState(vk) for vk in keys]        # low bit: pressed since we last asked
+            seen, self._hook_seen[name] = self._hook_seen.get(name), self._hook_events[name]
+            if seen is None:
+                continue                  # the first look only sets the starting point
+            if seen != self._hook_events[name]:
+                self._hook_misses[name] = 0
+            elif any(state & 1 for state in pressed):
+                self._hook_misses[name] += 1
+            if self._hook_misses[name] >= HOOK_MISSES:
+                self._hook_misses[name] = 0
+                back.append(name)
+        if back:
+            self.restart_listeners(back)
+        return back
+
+    def restart_listeners(self, names=("kb", "mouse")):
+        if "kb" in names and self._kb_listener is not None:
+            self._kb_listener.stop()
+            self._kb_listener = None
+        if "mouse" in names and self._mouse_listener is not None:
+            self._mouse_listener.stop()
+            self._mouse_listener = None
+        for name in names:
+            self._hook_seen.pop(name, None)
+        self.start_listeners()
 
     def _on_click(self, x, y, button, pressed):
         self._handle("mouse:" + button.name, pressed, (x, y))
@@ -513,23 +582,43 @@ class ClickEngine:
                 else:
                     held.pop(ident, None)
 
+            if not pressed and ident in self._held:
+                # Always finish a press, also when the key was removed or something else is going on meanwhile.
+                # Otherwise it stays lit in the dock and on the overlay.
+                if not (self._mouse_injected if ident.startswith("mouse:") else self._kb_injected):
+                    played, tier = self._held.pop(ident)
+                    if played and self.running:
+                        self._play(ident, "release", tier)
+                    self.events.put(("hit", ident, False))
+                return
+
             target = self.capture_target
             if target is not None:
                 if not pressed:
                     return
                 if ident == "key:esc":
-                    self.capture_target = None
+                    self._picked(ident)
                     self.events.put(("captured", self.capture_token, target, None, None))
                 elif target == "hotkey":
                     if ident.startswith("mouse:") or mod:
                         return  # wait for the main key of the combo
-                    self.capture_target = None
+                    self._picked(ident)
                     combo = make_combo(self._active_mods(), ident)
                     self.events.put(("captured", self.capture_token, target, combo, None))
                 else:
-                    self.capture_target = None
+                    self._picked(ident)
                     self.events.put(("captured", self.capture_token, target, ident, pos))
                 return
+
+            if ident in self._let_go:
+                # Still holding the key that was just picked: its repeats aren't presses.
+                now = time.perf_counter()
+                last, self._seen[ident] = self._seen.get(ident, 0.0), now
+                if pressed and now - last < REPEAT_SECONDS:
+                    return
+                self._let_go.discard(ident)
+                if not pressed:
+                    return
 
             if self.hotkeys and not mod:
                 if pressed:
@@ -559,7 +648,7 @@ class ClickEngine:
                 now = time.perf_counter()
                 last, self._seen[ident] = self._seen.get(ident, 0.0), now
                 if ident in self._held:
-                    if now - last < 1.2:
+                    if now - last < REPEAT_SECONDS:
                         return  # OS key-repeat while held
                     # Repeats arrive faster than this, so it's a new press: Windows swallowed the
                     # key-up (lock screen, UAC prompt), which used to eat the next click.
@@ -577,15 +666,14 @@ class ClickEngine:
                     self._press_times.append(now)
                     self.events.put(("played", ident))
                 self.events.put(("hit", ident, True))
-            else:
-                if ident not in self._held:
-                    return
-                played, tier = self._held.pop(ident)
-                if played and self.running:
-                    self._play(ident, "release", tier)
-                self.events.put(("hit", ident, False))
         except Exception:
             log.exception("Input handler error")
+
+    def _picked(self, ident):
+        """A capture just got its key."""
+        self.capture_target = None
+        self._let_go.add(ident)
+        self._seen[ident] = time.perf_counter()
 
     def shutdown(self):
         self._stopping = True

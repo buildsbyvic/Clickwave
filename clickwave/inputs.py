@@ -60,6 +60,16 @@ def key_to_id(key):
     return None
 
 
+def vk_of(ident):
+    """The Windows virtual-key code behind an input or a hotkey combo, or None."""
+    kind, _, value = (split_combo(ident)[1] or "").partition(":")
+    if kind == "vk" and value.isdigit():
+        return int(value)
+    if kind == "key":
+        return getattr(getattr(getattr(keyboard.Key, value, None), "value", None), "vk", None)
+    return {"left": 1, "right": 2, "middle": 4, "x1": 5, "x2": 6}.get(value) if kind == "mouse" else None
+
+
 def make_combo(mods, ident):
     ordered = [m for m in MOD_ORDER if m in mods]
     return "+".join(ordered + [ident])

@@ -17,6 +17,7 @@ import threading
 import time
 from ctypes import wintypes
 
+from .common import log
 from .com import (
     CLSCTX_ALL, GUID, PROPERTYKEY, PROPVARIANT, COMError, ole32, release, vcall,
 )
@@ -38,11 +39,10 @@ eConsole = 0
 DEVICE_STATE_ACTIVE = 0x1
 STGM_READ = 0
 AUDCLNT_SHAREMODE_SHARED = 0
-AUDCLNT_E_DEVICE_INVALIDATED = 0x88890004
 VT_LPWSTR = 31
 
 VOICES_PER_DEVICE = 8
-BUFFER_HNS = 6_000_000  # 600 ms of room per voice - longer than any click
+BUFFER_HNS = 6_000_000  # 600 ms of room per voice. Longer clips are faded out to fit (engine.fit_clip)
 
 
 class WAVEFORMATEX(ctypes.Structure):
@@ -167,6 +167,7 @@ class WasapiDevice:
         self.fmt = None          # (channels, rate, "f32" | "s16" | "s32")
         self.block = 0
         self.latency_ms = None
+        self.room = None         # frames that fit into one voice
         self.warm = False        # see set_warm
         self._voices = []
         self._lock = threading.Lock()
@@ -210,6 +211,7 @@ class WasapiDevice:
                     release(client)
                     raise
             self.ok = bool(self._voices) and self.fmt is not None
+            self.room = min((v.frames for v in self._voices), default=None)
         finally:
             if mix:
                 ole32.CoTaskMemFree(ctypes.cast(mix, _VP))
@@ -252,8 +254,14 @@ class WasapiDevice:
                     voice.running = True
                 voice.started_at = time.perf_counter()
             except COMError as e:
-                if e.hr == AUDCLNT_E_DEVICE_INVALIDATED:
-                    self.dead = True
+                self._failed(e)
+
+    def _failed(self, error):
+        """Unplugged, its format was changed, the Windows audio service restarted... The streams are no use after any of
+        these. The app sees `dead` and opens the device again."""
+        if not self.dead:
+            self.dead = True
+            log.warning("Output %s stopped working: %s", self.name, error)
 
     def set_warm(self, warm):
         """Keep every voice running (silent) so a click never waits for the output to wake up."""
@@ -267,8 +275,7 @@ class WasapiDevice:
                         vcall(voice.client, 10, [])  # Start
                         voice.running = True
                 except COMError as e:
-                    if e.hr == AUDCLNT_E_DEVICE_INVALIDATED:
-                        self.dead = True
+                    self._failed(e)
                     return
 
     def _padding(self, voice):
@@ -290,19 +297,23 @@ class WasapiDevice:
         return oldest
 
     def tidy(self):
-        """Stop voices that finished playing (frees the device to sleep)."""
-        if not self.ok or self.dead or self.warm:
+        """Stop voices that finished playing (frees the device to sleep). Also notices a device that went away, so it's
+        back before the next click needs it."""
+        if not self.ok or self.dead:
             return
         with self._lock:
             try:
+                if self._voices:
+                    self._padding(self._voices[0])
+                if self.warm:
+                    return
                 now = time.perf_counter()
                 for voice in self._voices:
                     if voice.running and now - voice.started_at > 0.5 and self._padding(voice) == 0:
                         vcall(voice.client, 11, [])
                         voice.running = False
             except COMError as e:
-                if e.hr == AUDCLNT_E_DEVICE_INVALIDATED:
-                    self.dead = True
+                self._failed(e)
 
     def close(self):
         with self._lock:

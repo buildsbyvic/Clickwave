@@ -4,6 +4,7 @@ Only asks GitHub for the latest release's version number - nothing about
 the user or their setup is sent.
 """
 
+import http.client
 import json
 import re
 import urllib.error
@@ -45,8 +46,10 @@ def check(timeout=6):
         raise OSError(f"GitHub answered with an error ({e.code})")
     except (urllib.error.URLError, TimeoutError) as e:
         raise OSError("couldn't reach GitHub - check your internet connection") from e
-    except ValueError as e:
+    except (ValueError, http.client.HTTPException) as e:
         raise OSError("GitHub sent an unexpected answer") from e
+    if not isinstance(data, dict):
+        raise OSError("GitHub sent an unexpected answer")
     latest = (data.get("tag_name") or data.get("name") or "").lstrip("vV")
     url = data.get("html_url") or RELEASES_URL
     return UpdateInfo(latest, url, is_newer(latest))

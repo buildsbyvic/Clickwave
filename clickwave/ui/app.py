@@ -3,6 +3,7 @@
 import copy
 import ctypes
 import os
+import re
 import secrets
 import sys
 import threading
@@ -85,7 +86,8 @@ class App(QObject):
             s["whats_new"] = "welcome"
         # The first start of a new version always shows the window, even if set to open minimized.
         self.first_run = s["seen_version"] != APP_VERSION
-        if self.first_run and s["whats_new"] != "welcome":
+        news = s["seen_version"].rsplit(".", 1)[0] != APP_VERSION.rsplit(".", 1)[0]       # a small fix has none
+        if self.first_run and news and s["whats_new"] != "welcome":
             s["whats_new"], s["tab"] = APP_VERSION, 0
 
         self.audio = AudioManager(s["backend"])
@@ -106,6 +108,8 @@ class App(QObject):
         self.output_note = ("", "")
         self.output_keys = []
         self.update_info = None
+        self._mend_at, self._mend_wait = None, 0.5      # see _mend_outputs
+        self._update_tries = 0
 
         apply_theme(s["theme"], s["accent"])
         self.apply_engine_config()
@@ -238,10 +242,10 @@ class App(QObject):
             keys.append(monitor)
         if not app_mode and s["send_to_stream"] and stream and stream not in keys:
             keys.append(stream)
-        if not keys:
-            note = note or ("No output is on, so clicks are silent.", "warn")
-        elif not app_mode and s["send_to_stream"] and stream is None:
+        if not app_mode and s["send_to_stream"] and st == "auto" and stream is None:
             note = note or ("No virtual cable found.", "warn")
+        elif not keys:
+            note = note or ("No output is on, so clicks are silent.", "warn")
         levels = {}
         if stream:
             levels[stream] = s["stream_level"] / 100.0
@@ -258,6 +262,32 @@ class App(QObject):
         self.engine.rebuild()
         self.changed.emit("devices")
         self.save_soon()
+
+    def _wanted(self):
+        return [k for k in dict.fromkeys(self.output_keys + [self.engine.cue_key]) if k]
+
+    def devices_polled(self):
+        """Something was plugged in, unplugged or made the default. Only touch the sound if that concerns us:
+        rendering it again while you play can hold a click up."""
+        def now():
+            return list(self.output_keys), self.engine.cue_key, dict(self.engine.device_levels)
+        before = now()
+        self.apply_devices()
+        if now() != before or self.audio.broken(self._wanted()):
+            self.engine.rebuild()
+        self.changed.emit("devices")
+
+    def _mend_outputs(self):
+        """Bring back an output that stopped working or wouldn't open. Quickly at first, then less and less often."""
+        broken, now = self.audio.broken(self._wanted()), time.monotonic()
+        if not broken:
+            self._mend_at, self._mend_wait = None, 0.5
+        elif self._mend_at is None:
+            self._mend_at = now + 0.4            # it may just be opening
+        elif now >= self._mend_at:
+            self.engine.mend(broken)
+            self._mend_wait = min(20.0, self._mend_wait * 2)
+            self._mend_at = now + self._mend_wait
 
     def device_name(self):
         key = self.output_keys[0] if self.output_keys else None
@@ -339,6 +369,8 @@ class App(QObject):
         if closed:
             self.output_note = (f"Couldn't open {self.audio.name_of(closed[0]) or 'the output device'}. "
                                 "Another app may be using it.", "bad")
+        elif self.output_note[1] == "bad":
+            self.apply_devices()                 # it's back
         self.changed.emit("output")
 
     # ============================================================
@@ -740,7 +772,7 @@ class App(QObject):
             self.set_running(not self.engine.running)
         elif action in ("vol_up", "vol_down"):
             v = s.p("volume")
-            v = (v // 10 + 1) * 10 if action == "vol_up" else -(-v // 10 - 1) * 10
+            v = (v // 10 + 1) * 10 if action == "vol_up" else (-(-v // 10) - 1) * 10      # the next full ten
             self.set_volume(max(0, min(200, v)))
             self.changed.emit("volume")
             self.popup(f"Volume {s.p('volume')}%", T.accent)
@@ -822,7 +854,7 @@ class App(QObject):
         self.games_changed()
 
     def games_changed(self):
-        self.watcher = GameWatcher()      # look again with the new list
+        self.watcher.look_again()
         self.apply_engine_config()
         self.changed.emit("games")
         self.save_soon()
@@ -1025,6 +1057,7 @@ class App(QObject):
             for k, v in keep.items():
                 self.settings[k] = v
             self._down.clear()
+            self.overlay.set_style(self.settings["overlay_style"])
             self.settings["onboarded"] = True
             self.apply_devices()
             self.apply_engine_config()
@@ -1047,9 +1080,15 @@ class App(QObject):
             except OSError as e:
                 msg = str(e)
                 log.info("Update check failed: %s", msg)
-                if manual:
-                    self.run_ui.emit(lambda: self.say(f"Couldn't check: {msg}", "warn"))
+                self.run_ui.emit(lambda: self.say(f"Couldn't check: {msg}", "warn") if manual else self._check_later())
         threading.Thread(target=work, daemon=True).start()
+
+    def _check_later(self):
+        """Opened together with Windows, Clickwave is often faster than the network."""
+        self._update_tries += 1
+        if self._update_tries <= 3:
+            QTimer.singleShot(self._update_tries ** 2 * 60_000,
+                              lambda: self.settings["check_updates"] and self.check_updates(manual=False))
 
     def _update_result(self, info, manual):
         if info.newer:
@@ -1082,7 +1121,11 @@ class App(QObject):
                 lines += ["Recent log:"] + [ln.rstrip()[:220] for ln in tail]
         except OSError:
             pass
-        return "\n".join(lines).replace(os.path.expanduser("~"), "%USERPROFILE%")
+        report = "\n".join(lines).replace(os.path.expanduser("~"), "%USERPROFILE%")
+        for secret in (s["overlay_token"], s["dock_token"]):         # older logs hold the overlay's private link
+            if secret:
+                report = report.replace(secret, "...")
+        return re.sub(r"(http://127\.0\.0\.\d+:\d+/)[\w-]{16,}", r"\1...", report)
 
     def report_problem(self):
         from urllib.parse import quote
@@ -1152,26 +1195,44 @@ class App(QObject):
             self._watch_games()
             if self.engine.running and self.engine.app_filter is not None:
                 self.changed.emit("stats")
+            self._check_hook()
+            self._mend_outputs()
             if n % 2 == 0:
                 self.engine.tidy()
-                self._check_hook()
                 if self.settings["stats_files"]:
                     st = self.stats()
                     write_stat_files(st["cps"], st["peak"], st["session"], st["lifetime"], self.settings["best_cps"])
             if n % 4 == 0 and self.audio.changed():
                 log.info("Audio devices changed - reconnecting")
                 self.audio.refresh()
+                self.devices_polled()
+            if n % 4 == 0 and self.tray is None and self.settings["tray"]:
+                self.setup_tray()                # opened with Windows, before the taskbar was ready
+            if n % 10 == 0 and self.audio.recovered():
+                log.info("Windows audio is up - switching to low latency")
+                self.audio.set_backend(self.settings["backend"])
                 self.devices_changed()
             if n % 60 == 0:
-                self.save()
-                if self.engine.running:
-                    self.history.save()
+                self.save_all()
         except Exception:
             log.exception("Background tick failed")
 
+    def save_all(self):
+        self.save()
+        if self.engine.running:
+            self.history.save()
+
     def _check_hook(self):
+        for name in self.engine.check_hooks():
+            log.warning("Windows dropped the %s hook - hooked again", {"kb": "keyboard"}.get(name, name))
         kb = self.engine._kb_listener
-        if kb is not None and not kb.is_alive() and "hook" not in self._warned:
+        if kb is None or kb.is_alive():
+            return
+        if "hook retry" not in self._warned:
+            self._warned.add("hook retry")
+            log.warning("Keyboard hook stopped - starting it again")
+            self.engine.restart_listeners(("kb",))
+        elif "hook" not in self._warned:
             self._warned.add("hook")
             log.error("Keyboard hook stopped")
             show_message(self.win, "Clicks stopped working", "Windows stopped sending key presses to Clickwave.",
@@ -1470,6 +1531,7 @@ def main():
             code = 1
         log.info("Selftest: %s", "OK" if code == 0 else "FAILED")
         os._exit(code)
+    sys.setswitchinterval(0.0005)            # a key press never waits long for whatever else is being worked out
     mutex = winutil.acquire_single_instance()
     if mutex is None:
         return
@@ -1492,6 +1554,7 @@ def main():
         log.exception("Startup failed")
         winutil.message_box(f"Clickwave couldn't start.\n\nDetails are in:\n{LOG_PATH}")
         raise
+    qt.commitDataRequest.connect(lambda *_: app.save_all())      # Windows is shutting down or signing out
     win.restore()
     win.apply_on_top()
     if app.first_run or not app.settings["start_minimized"]:

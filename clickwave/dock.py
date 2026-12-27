@@ -15,10 +15,11 @@ import hmac
 import json
 import queue
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import urlparse
 
 from .common import APP_VERSION, log
+from .overlay import open_server
 
 HOST = "127.0.0.2"
 MAX_BODY = 4096
@@ -35,14 +36,6 @@ def clean_command(data):
     if kind is None or type(value) is not kind or (kind is str and len(value) > 200):
         return None
     return name, value
-
-
-class _Quiet(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = False
-
-    def handle_error(self, request, client_address):
-        pass                    # a closed tab mid-request isn't worth a log entry
 
 
 class DockServer:
@@ -163,18 +156,13 @@ class DockServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-        for candidate in range(port, port + 10):
-            try:
-                self._httpd = _Quiet((HOST, candidate), Handler)
-                break
-            except OSError:
-                continue
-        else:
+        self._httpd = open_server(HOST, port, Handler)
+        if self._httpd is None:
             log.warning("Dock: no free port near %d", port)
             return False
-        self.port = candidate
+        self.port = self._httpd.server_address[1]
         threading.Thread(target=self._httpd.serve_forever, name="ClickwaveDock", daemon=True).start()
-        log.info("OBS dock running on port %d", candidate)
+        log.info("OBS dock running on port %d", self.port)
         return True
 
     def stop(self):

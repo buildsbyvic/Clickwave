@@ -200,7 +200,7 @@ class SyncDialog(Dialog):
         self.timer.start()
 
     def taps(self):
-        return [t for t in self.app.engine.tap_log if t >= self.since][-60:]
+        return [t for t in list(self.app.engine.tap_log) if t >= self.since][-60:]
 
     def on_changed(self, topic):
         if topic == "stats" and self.dots is not None:

@@ -5,9 +5,10 @@ import logging.handlers
 import os
 import sys
 import threading
+import time
 
 APP_NAME = "Clickwave"
-APP_VERSION = "5.2.0"
+APP_VERSION = "5.2.1"
 APP_TAGLINE = "Click sounds for your inputs"
 
 # When bundled into a standalone .exe with PyInstaller, bundled files
@@ -37,6 +38,32 @@ ISSUES_URL = REPO_URL + "/issues"
 API_LATEST_URL = "https://api.github.com/repos/buildsbyvic/Clickwave/releases/latest"
 
 log = logging.getLogger("clickwave")
+
+
+def read_text(path, encoding="utf-8", tries=6):
+    """Read a file, waiting a moment if another program (antivirus, backup, sync) has it open right now."""
+    for left in range(tries - 1, -1, -1):
+        try:
+            with open(path, encoding=encoding) as f:
+                return f.read()
+        except FileNotFoundError:
+            raise
+        except OSError:
+            if not left:
+                raise
+            time.sleep(0.15)
+
+
+def write_text(path, text):
+    """Replace a file in one step. It's on the disk before it takes over, so a crash or power cut leaves the old one or
+    the new one, never an empty one."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def migrate_from_gd_click():

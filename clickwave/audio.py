@@ -18,6 +18,7 @@ CABLE_HINTS = ("Voicemeeter Input", "CABLE Input", "VoiceMeeter", "CABLE", "VB-A
 class AudioManager:
     def __init__(self, preference="auto"):
         self.com = com_thread()
+        self.preference = preference
         self.backend = None
         self.devices = []          # [(key, name)]
         self.default_key = None    # key of the current system default
@@ -29,6 +30,7 @@ class AudioManager:
     # --- backend ---
     def set_backend(self, preference):
         self.close_all()
+        self.preference = preference
         self.backend = None
         if preference in ("auto", "wasapi"):
             try:
@@ -62,6 +64,21 @@ class AudioManager:
             stale = [k for k, d in self._open.items() if k not in live or d.dead]
         for key in stale:
             self._close_key(key)
+
+    def recovered(self):
+        """True if low latency was wanted but Windows had no working audio when Clickwave started (it can start before
+        the audio service does), and now it has."""
+        if self.backend != "legacy" or self.preference == "legacy":
+            return False
+        try:
+            return bool(self.com.call(wasapi.list_devices))
+        except Exception:
+            return False
+
+    def broken(self, keys):
+        """Which of these outputs aren't open and working right now?"""
+        with self._lock:
+            return [k for k in keys if k not in self._open or self._open[k].dead or not self._open[k].ok]
 
     def changed(self):
         """True if the device list or default device changed since refresh()."""

@@ -11,7 +11,7 @@ import os
 import shutil
 import time
 
-from .common import APPDATA_DIR, SETTINGS_PATH, log
+from .common import SETTINGS_PATH, log, read_text, write_text
 from .tuner import TUNE_DEFAULTS, clean_tune
 
 DEFAULT_INPUTS = ["vk:87", "vk:82", "key:up"]   # W, R, Up Arrow
@@ -159,6 +159,7 @@ class Settings:
     def __init__(self, path=SETTINGS_PATH):
         self.path = path
         self.upgraded_from = None    # settings version we came from, if older
+        self._written = None
         self.data = copy.deepcopy(GLOBAL_DEFAULTS)
         self._load()
 
@@ -222,8 +223,10 @@ class Settings:
     def _load(self):
         try:
             # utf-8-sig: tolerate a BOM (Notepad's "UTF-8 with BOM", PowerShell)
-            with open(self.path, "r", encoding="utf-8-sig") as f:
-                loaded = json.load(f)
+            loaded = json.loads(read_text(self.path, "utf-8-sig"))
+            if not isinstance(loaded, dict):
+                raise ValueError("not a settings file")
+            self._keep_good()
         except FileNotFoundError:
             return
         except (OSError, ValueError) as e:
@@ -232,10 +235,12 @@ class Settings:
                 shutil.copyfile(self.path, self.path + ".bad")
             except OSError:
                 pass
-            log.warning("Settings unreadable, using defaults (copy kept as settings.json.bad): %s", e)
-            return
-        if not isinstance(loaded, dict):
-            return
+            try:
+                loaded = json.loads(read_text(self.path + ".good", "utf-8-sig"))
+                log.warning("Settings unreadable, using the ones from the last start (copy kept as settings.json.bad): %s", e)
+            except (OSError, ValueError):
+                log.warning("Settings unreadable, using defaults (copy kept as settings.json.bad): %s", e)
+                return
         if "version" not in loaded and ("volume" in loaded or "inputs" in loaded):
             loaded = migrate_v2(loaded)
         # Existing users (settings from an earlier version) skip the welcome card.
@@ -276,6 +281,13 @@ class Settings:
         if isinstance(self.data["best_test"], int):
             self.data["best_test"] = float(self.data["best_test"])
 
+    def _keep_good(self):
+        """A copy of the file that just opened fine, in case the next one doesn't."""
+        try:
+            shutil.copyfile(self.path, self.path + ".good")
+        except OSError as e:
+            log.info("Couldn't copy the settings: %s", e)
+
     def backup(self):
         """Keep the pre-upgrade file so going back to an older Clickwave loses nothing."""
         try:
@@ -287,11 +299,10 @@ class Settings:
 
     def save(self):
         try:
-            os.makedirs(os.path.dirname(self.path) or APPDATA_DIR, exist_ok=True)
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2)
-            os.replace(tmp, self.path)
+            text = json.dumps(self.data, indent=2)
+            if text != self._written or not os.path.exists(self.path):
+                write_text(os.path.abspath(self.path), text)
+                self._written = text
             return True
         except OSError as e:
             log.warning("Could not save settings: %s", e)

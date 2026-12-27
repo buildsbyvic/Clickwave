@@ -10,7 +10,7 @@ import os
 import threading
 import time
 
-from .common import HISTORY_PATH, log
+from .common import HISTORY_PATH, log, read_text, write_text
 
 MERGE_SECONDS = 120        # a restart this soon continues the session
 MIN_CLICKS = 5             # shorter ones aren't worth keeping
@@ -39,12 +39,13 @@ class History:
         self._pending = 0          # highest CPS inside the current step
         self._tick = 0
         self._lock = threading.Lock()
+        self._texts = {}           # id -> (session, its JSON), so a save only has to put what's new into words
+        self._written = None
         self._load()
 
     def _load(self):
         try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = json.loads(read_text(self.path))
             self.sessions = [c for c in map(_clean, data.get("sessions", [])) if c][-MAX_SESSIONS:]
         except FileNotFoundError:
             pass
@@ -62,6 +63,7 @@ class History:
             last = self.sessions[-1]
             if last["profile"] == profile and 0 <= now - last["end"] < MERGE_SECONDS:
                 self.current = self.sessions.pop()
+                self._texts.pop(id(last), None)          # it goes on, so its text is out of date
         if self.current is None:
             self.current = {"start": now, "end": now, "active": 0.0, "clicks": 0, "peak": 0, "profile": profile,
                             "keys": {}, "step": 1, "cps": []}
@@ -132,14 +134,22 @@ class History:
         self.save()
 
     def save(self):
-        keep = self.sessions + ([self.current] if self.current and self.current["clicks"] >= MIN_CLICKS else [])
+        # This runs every half minute while you play. Writing a full history out in one go would hold a click up.
+        def text(s):
+            return json.dumps(s, separators=(",", ":"))
+        old, self._texts = self._texts, {}
+        for s in self.sessions:                   # finished, so they don't change anymore
+            self._texts[id(s)] = old.get(id(s)) or (s, text(s))
+        parts = [t for _, t in self._texts.values()]
+        if self.current and self.current["clicks"] >= MIN_CLICKS:
+            parts.append(text(self.current))
+        whole = '{"version":1,"sessions":[' + ",".join(parts) + "]}"
         with self._lock:
+            if whole == self._written and os.path.exists(self.path):
+                return
             try:
-                os.makedirs(os.path.dirname(self.path), exist_ok=True)
-                tmp = self.path + ".tmp"
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump({"version": 1, "sessions": keep}, f, separators=(",", ":"))
-                os.replace(tmp, self.path)
+                write_text(self.path, whole)
+                self._written = whole
             except OSError as e:
                 log.warning("Could not save history: %s", e)
 

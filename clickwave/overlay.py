@@ -16,6 +16,7 @@ import hmac
 import json
 import os
 import queue
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
@@ -250,6 +251,37 @@ connect();
 </script></body></html>"""
 
 
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False      # on Windows, "reuse" would share a port that another program already has
+
+    def handle_error(self, request, client_address):
+        pass                         # a closed tab mid-request isn't worth a log entry
+
+
+class _Reusing(LocalServer):
+    allow_reuse_address = True
+
+
+def open_server(host, port, handler):
+    """A server on the first free port from `port` on, or None. OBS remembers the port in its link, so the first one is
+    kept whenever possible, also right after a restart when old connections still linger on it."""
+    for candidate in range(port, port + 10):
+        try:
+            return LocalServer((host, candidate), handler)
+        except OSError:
+            pass
+        with socket.socket() as probe:
+            probe.settimeout(0.3)
+            if probe.connect_ex((host, candidate)) == 0:
+                continue                 # another program really is there
+        try:
+            return _Reusing((host, candidate), handler)
+        except OSError:
+            pass
+    return None
+
+
 class OverlayServer:
     def __init__(self):
         self.port = None
@@ -356,21 +388,15 @@ class OverlayServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-        for candidate in range(port, port + 10):
-            try:
-                httpd = ThreadingHTTPServer(("127.0.0.1", candidate), Handler)
-                httpd.daemon_threads = True
-                break
-            except OSError:
-                continue
-        else:
+        httpd = open_server("127.0.0.1", port, Handler)
+        if httpd is None:
             log.warning("Overlay: no free port near %d", port)
             return False
         self._httpd = httpd
-        self.port = candidate
+        self.port = httpd.server_address[1]
         self._thread = threading.Thread(target=httpd.serve_forever, name="ClickwaveOverlay", daemon=True)
         self._thread.start()
-        log.info("Overlay running at %s", self.url)
+        log.info("Overlay running on port %d", self.port)        # not the link: its secret stays out of the log
         return True
 
     def stop(self):
@@ -410,7 +436,7 @@ class OverlayServer:
             self._down.add(ident)
         else:
             self._down.discard(ident)
-        if self._httpd:
+        if self._clients:
             self._broadcast({"type": "hit", "id": ident, "down": down})
 
     def stats(self, cps, peak, clicks):

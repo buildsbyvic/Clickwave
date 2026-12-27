@@ -100,8 +100,23 @@ def scene_file(folder=None):
     return max(files, key=os.path.getmtime) if files else None
 
 
+_read = (None, [])        # what the last scene file held, so it's only read again when OBS writes it
+
+
 def read_sources(path):
     """[{id, name, muted, volume, settings}] from a scene file, global audio devices included."""
+    global _read
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size)
+    except (OSError, TypeError):
+        return []
+    if _read[0] != key:
+        _read = (key, _read_sources(path))
+    return [dict(s) for s in _read[1]]
+
+
+def _read_sources(path):
     try:
         with open(path, "r", encoding="utf-8-sig") as f:
             data = json.load(f)
